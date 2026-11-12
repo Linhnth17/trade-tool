@@ -71,12 +71,25 @@ public sealed class OkxClient(bool futures) : IMarketData
         return result.Count > total ? result.GetRange(result.Count - total, total) : result;
     }
 
-    public async IAsyncEnumerable<(Candle Candle, bool IsClosed)> StreamKlinesAsync(
-        string symbol, string interval, [EnumeratorCancellation] CancellationToken ct)
+    /// <summary>Đòn bẩy tối đa OKX cho phép (trường "lever" của instrument), vd. BTC 100, DOGE 50.</summary>
+    public async Task<double?> MaxLeverageAsync(string symbol, CancellationToken ct)
+    {
+        string type = futures ? "SWAP" : "SPOT";
+        await using var stream = await _http.GetStreamAsync($"/api/v5/public/instruments?instType={type}&instId={InstId(symbol)}", ct);
+        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
+        var data = doc.RootElement.GetProperty("data");
+        return data.GetArrayLength() > 0 && double.TryParse(data[0].GetProperty("lever").GetString(),
+            NumberStyles.Float, CultureInfo.InvariantCulture, out var lev) ? lev : null;
+    }
+
+    public async IAsyncEnumerable<(string Symbol, Candle Candle, bool IsClosed)> StreamManyAsync(
+        IReadOnlyList<string> symbols, string interval, [EnumeratorCancellation] CancellationToken ct)
     {
         using var ws = new ClientWebSocket();
         await ws.ConnectAsync(new Uri(WsUrl), ct);
-        string sub = $$"""{"op":"subscribe","args":[{"channel":"candle{{Bar(interval)}}","instId":"{{InstId(symbol)}}"}]}""";
+        var bySymbol = symbols.ToDictionary(InstId, s => s); // "BTC-USDT-SWAP" → "BTCUSDT"
+        string args = string.Join(",", bySymbol.Keys.Select(id => $$"""{"channel":"candle{{Bar(interval)}}","instId":"{{id}}"}"""));
+        string sub = $$"""{"op":"subscribe","args":[{{args}}]}""";
         await ws.SendAsync(new ReadOnlyMemory<byte>(Encoding.UTF8.GetBytes(sub)), WebSocketMessageType.Text, true, ct);
 
         // OKX ngắt kết nối nếu 30 giây không có gì: gửi "ping" định kỳ
@@ -96,8 +109,8 @@ public sealed class OkxClient(bool futures) : IMarketData
 
         var buffer = new byte[16 * 1024];
         using var ms = new MemoryStream();
-        Candle? last = null;
-        bool lastClosed = false;
+        // Theo dõi riêng từng symbol: nến cuối đã thấy và đã báo "đóng" chưa
+        var last = new Dictionary<string, (Candle Candle, bool Closed)>();
 
         try
         {
@@ -128,20 +141,22 @@ public sealed class OkxClient(bool futures) : IMarketData
                 if (root.TryGetProperty("event", out var ev) && ev.GetString() == "error")
                     throw new InvalidOperationException($"OKX: {root.GetProperty("msg").GetString()}");
                 if (!root.TryGetProperty("data", out var data)) continue; // xác nhận subscribe...
+                string? instId = root.TryGetProperty("arg", out var arg) && arg.TryGetProperty("instId", out var id) ? id.GetString() : null;
+                if (instId is null || !bySymbol.TryGetValue(instId, out var symbol)) continue;
 
                 foreach (var k in data.EnumerateArray())
                 {
                     var candle = Parse(k);
                     bool closed = k[8].GetString() == "1";
+                    bool seen = last.TryGetValue(symbol, out var prev);
 
                     // Sang nến mới mà chưa nhận được bản "đã đóng" của nến trước → coi nến trước là đã đóng
-                    if (last is not null && !lastClosed && candle.OpenTime > last.OpenTime)
-                        yield return (last, true);
+                    if (seen && !prev.Closed && candle.OpenTime > prev.Candle.OpenTime)
+                        yield return (symbol, prev.Candle, true);
 
-                    if (closed && last is not null && lastClosed && last.OpenTime == candle.OpenTime) continue; // trùng
-                    yield return (candle, closed);
-                    last = candle;
-                    lastClosed = closed;
+                    if (closed && seen && prev.Closed && prev.Candle.OpenTime == candle.OpenTime) continue; // trùng
+                    yield return (symbol, candle, closed);
+                    last[symbol] = (candle, closed);
                 }
             }
         }

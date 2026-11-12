@@ -63,14 +63,16 @@ public sealed class BinanceClient(bool futures) : IMarketData
     }
 
     /// <summary>
-    /// Stream nến real-time. Trả về (nến, đã đóng chưa). Kết thúc khi server đóng kết nối.
+    /// Stream nến real-time nhiều symbol qua "combined stream" (một kết nối). Kết thúc khi server đóng kết nối.
     /// </summary>
-    public async IAsyncEnumerable<(Candle Candle, bool IsClosed)> StreamKlinesAsync(
-        string symbol, string interval, [EnumeratorCancellation] CancellationToken ct)
+    public async IAsyncEnumerable<(string Symbol, Candle Candle, bool IsClosed)> StreamManyAsync(
+        IReadOnlyList<string> symbols, string interval, [EnumeratorCancellation] CancellationToken ct)
     {
         using var ws = new ClientWebSocket();
         ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
-        await ws.ConnectAsync(new Uri($"{_wsBase}/{symbol.ToLowerInvariant()}@kline_{interval}"), ct);
+        // .../ws/<stream> là một stream; .../stream?streams=a/b/c là nhiều stream, mỗi tin nhắn bọc trong {"stream","data"}
+        string streams = string.Join('/', symbols.Select(s => $"{s.ToLowerInvariant()}@kline_{interval}"));
+        await ws.ConnectAsync(new Uri($"{_wsBase[..^"/ws".Length]}/stream?streams={streams}"), ct);
 
         var buffer = new byte[16 * 1024];
         using var ms = new MemoryStream();
@@ -97,7 +99,9 @@ public sealed class BinanceClient(bool futures) : IMarketData
             } while (!r.EndOfMessage);
 
             using var doc = JsonDocument.Parse(ms.ToArray());
-            if (!doc.RootElement.TryGetProperty("k", out var k)) continue;
+            var root = doc.RootElement.TryGetProperty("data", out var d) ? d : doc.RootElement;
+            if (!root.TryGetProperty("k", out var k)) continue;
+            string symbol = k.GetProperty("s").GetString()!;
 
             var candle = new Candle(
                 DateTimeOffset.FromUnixTimeMilliseconds(k.GetProperty("t").GetInt64()),
@@ -107,7 +111,7 @@ public sealed class BinanceClient(bool futures) : IMarketData
                 ParseNum(k.GetProperty("c")),
                 ParseNum(k.GetProperty("v")));
 
-            yield return (candle, k.GetProperty("x").GetBoolean());
+            yield return (symbol, candle, k.GetProperty("x").GetBoolean());
         }
     }
 

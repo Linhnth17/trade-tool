@@ -5,3 +5,4 @@ reports/
 *.user
 Dockerfile
 .dockerignore
+cache/

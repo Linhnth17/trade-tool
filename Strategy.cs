@@ -50,6 +50,14 @@ public sealed class StrategySettings
     public int PullbackLookback { get; init; } = 3;    // giá chạm EMA nhanh trong 3 nến gần nhất
     public int CooldownBars { get; init; } = 3;        // đóng lệnh xong nghỉ 3 nến mới vào lệnh mới
 
+    // ── Breakout: phá đỉnh/đáy N nến khi thị trường có xu hướng ──
+    public int BreakoutLookback { get; init; } = 20;
+    public double BreakoutRsiMax { get; init; } = 80;  // Long phá đỉnh nhưng RSI ≥ 80 = đuổi giá quá xa → bỏ
+
+    // ── MeanRev: thị trường đi ngang → mua chạm dải Bollinger dưới / bán chạm dải trên, chốt ở đường giữa ──
+    public double MeanRevRsiLong { get; init; } = 35;  // Long khi RSI < 35
+    public double MeanRevRsiShort { get; init; } = 65; // Short khi RSI > 65
+
     /// <summary>
     /// false (mặc định): lệnh chỉ đóng khi chạm TP hoặc SL.
     /// true: thoát sớm thêm khi MACD cắt ngược chiều / giá đóng cửa vượt ngược EMA chậm.
@@ -85,6 +93,17 @@ public sealed class StrategySettings
 public static class EntryModes
 {
     public const string Classic = "Classic", Window = "Window", Pullback = "Pullback", Combo = "Combo";
+
+    /// <summary>Phá đỉnh/đáy BreakoutLookback nến khi có xu hướng.</summary>
+    public const string Breakout = "Breakout";
+    /// <summary>Chỉ đánh lúc sideway: chạm dải Bollinger + RSI cực trị, chốt ở đường giữa.</summary>
+    public const string MeanRev = "MeanRev";
+    /// <summary>Có xu hướng → Combo (MACD/pullback); sideway → MeanRev.</summary>
+    public const string Hybrid = "Hybrid";
+    /// <summary>Có xu hướng → Breakout; sideway → MeanRev.</summary>
+    public const string HybridBreakout = "HybridBreakout";
+
+    public static readonly string[] All = [Classic, Combo, Breakout, MeanRev, Hybrid, HybridBreakout];
 }
 
 public enum Side { Long, Short }
@@ -162,9 +181,11 @@ public sealed class MacdTrendStrategy(StrategySettings s)
     public (bool Sideway, string Label) Regime(IndicatorSnapshot x)
     {
         if (double.IsNaN(x.Adx) || double.IsNaN(x.Chop)) return (false, "Đang tính chỉ báo…");
-        bool sideway = x.Adx < s.AdxMin || x.Chop > s.ChopMax;
+        bool sideway = IsSideway(x, s);
         if (sideway)
-            return (true, $"SIDEWAY (ADX {x.Adx:F0}, CHOP {x.Chop:F0}): bỏ qua mua bán");
+            return (true, EffectiveMode(x, s) == EntryModes.MeanRev
+                ? $"SIDEWAY (ADX {x.Adx:F0}, CHOP {x.Chop:F0}): đánh trong biên Bollinger"
+                : $"SIDEWAY (ADX {x.Adx:F0}, CHOP {x.Chop:F0}): bỏ qua mua bán");
         string strength = x.Adx >= 40 ? "rất mạnh" : x.Adx >= 30 ? "mạnh" : "vừa";
         return (false, $"XU HƯỚNG {(x.PlusDi >= x.MinusDi ? "TĂNG" : "GIẢM")} {strength} (ADX {x.Adx:F0}, CHOP {x.Chop:F0})");
     }
@@ -177,31 +198,11 @@ public sealed class MacdTrendStrategy(StrategySettings s)
     /// </summary>
     public TradePlan Plan(Side side, IndicatorSnapshot x)
     {
+        if (EffectiveMode(x, s) == EntryModes.MeanRev) return MeanRevPlan(side, x);
+
         int dir = side == Side.Long ? 1 : -1;
         double entry = x.Close, atr = x.Atr;
-        string low = side == Side.Long ? "đáy" : "đỉnh";
-
-        // ── SL theo cấu trúc giá ──
-        double swing = side == Side.Long ? x.SwingLow : x.SwingHigh;
-        double risk = dir * (entry - swing) + s.SlAtrBuffer * atr;
-        string slBasis;
-        if (risk < s.SlMinAtr * atr)
-        {
-            risk = s.SlMinAtr * atr;
-            slBasis = $"{low} {s.SwingLookback} nến gần nhất ({swing:N2}) quá sát giá vào, nên nới SL ra tối thiểu {s.SlMinAtr:0.##} × ATR " +
-                      "để không bị nhiễu quét";
-        }
-        else if (risk > s.SlMaxAtr * atr)
-        {
-            risk = s.SlMaxAtr * atr;
-            slBasis = $"{low} {s.SwingLookback} nến gần nhất ({swing:N2}) quá xa, nên giới hạn SL ở {s.SlMaxAtr:0.##} × ATR " +
-                      "để lỗ không quá lớn";
-        }
-        else
-            slBasis = $"đặt {(side == Side.Long ? "dưới" : "trên")} {low} {s.SwingLookback} nến gần nhất ({swing:N2}) " +
-                      $"thêm {s.SlAtrBuffer:0.##} × ATR đệm: nếu giá phá qua {low} này thì nhịp {(side == Side.Long ? "tăng" : "giảm")} " +
-                      "đã hỏng, nên cắt lỗ";
-        double sl = entry - dir * risk;
+        var (risk, sl, slBasis) = StructureStop(side, x);
 
         // ── TP theo độ mạnh xu hướng ──
         double strength = Math.Clamp((x.Adx - s.AdxMin) / (40 - s.AdxMin), 0, 1);
@@ -229,6 +230,63 @@ public sealed class MacdTrendStrategy(StrategySettings s)
         return new TradePlan(side, entry, sl, tp, rr, targetR, slBasis, tpBasis, obstacle);
     }
 
+    /// <summary>SL sau đáy (Long) / đỉnh (Short) SwingLookback nến gần nhất + đệm ATR, giới hạn [SlMinAtr, SlMaxAtr] × ATR.</summary>
+    private (double Risk, double StopLoss, string Basis) StructureStop(Side side, IndicatorSnapshot x)
+    {
+        int dir = side == Side.Long ? 1 : -1;
+        double entry = x.Close, atr = x.Atr;
+        string low = side == Side.Long ? "đáy" : "đỉnh";
+        double swing = side == Side.Long ? x.SwingLow : x.SwingHigh;
+        double risk = dir * (entry - swing) + s.SlAtrBuffer * atr;
+        string basis;
+        if (risk < s.SlMinAtr * atr)
+        {
+            risk = s.SlMinAtr * atr;
+            basis = $"{low} {s.SwingLookback} nến gần nhất ({swing:N2}) quá sát giá vào, nên nới SL ra tối thiểu {s.SlMinAtr:0.##} × ATR " +
+                    "để không bị nhiễu quét";
+        }
+        else if (risk > s.SlMaxAtr * atr)
+        {
+            risk = s.SlMaxAtr * atr;
+            basis = $"{low} {s.SwingLookback} nến gần nhất ({swing:N2}) quá xa, nên giới hạn SL ở {s.SlMaxAtr:0.##} × ATR " +
+                    "để lỗ không quá lớn";
+        }
+        else
+            basis = $"đặt {(side == Side.Long ? "dưới" : "trên")} {low} {s.SwingLookback} nến gần nhất ({swing:N2}) " +
+                    $"thêm {s.SlAtrBuffer:0.##} × ATR đệm: nếu giá phá qua {low} này thì nhịp {(side == Side.Long ? "tăng" : "giảm")} " +
+                    "đã hỏng, nên cắt lỗ";
+        return (risk, entry - dir * risk, basis);
+    }
+
+    /// <summary>
+    /// MeanRev: SL như trên (sau đáy/đỉnh vừa tạo khi chạm dải Bollinger), TP = đường giữa Bollinger —
+    /// trong thị trường đi ngang giá hay quay về trung bình, không kỳ vọng chạy xa hơn.
+    /// </summary>
+    private TradePlan MeanRevPlan(Side side, IndicatorSnapshot x)
+    {
+        int dir = side == Side.Long ? 1 : -1;
+        var (risk, sl, slBasis) = StructureStop(side, x);
+        double tp = x.BbMid;
+        string tpBasis = $"đường giữa Bollinger {s.BbPeriod} nến ({tp:N2}): thị trường đang đi ngang nên chỉ kỳ vọng giá " +
+                         $"quay về trung bình, không đặt mục tiêu xa hơn";
+        double rr = dir * (tp - x.Close) / risk;
+        return new TradePlan(side, x.Close, sl, tp, rr, rr, slBasis, tpBasis, null);
+    }
+
+    /// <summary>Sideway theo bộ lọc ADX/CHOP (dùng chung cho chiến lược, ghi chú và giao diện).</summary>
+    public static bool IsSideway(IndicatorSnapshot x, StrategySettings s) => x.Adx < s.AdxMin || x.Chop > s.ChopMax;
+
+    /// <summary>
+    /// Chế độ thực sự dùng ở nến này: Hybrid = Combo khi có xu hướng / MeanRev khi sideway;
+    /// HybridBreakout = Breakout khi có xu hướng / MeanRev khi sideway; còn lại giữ nguyên.
+    /// </summary>
+    public static string EffectiveMode(IndicatorSnapshot x, StrategySettings s) => s.EntryMode switch
+    {
+        EntryModes.Hybrid => IsSideway(x, s) ? EntryModes.MeanRev : EntryModes.Combo,
+        EntryModes.HybridBreakout => IsSideway(x, s) ? EntryModes.MeanRev : EntryModes.Breakout,
+        _ => s.EntryMode,
+    };
+
     /// <summary>Từng điều kiện LONG và đã thỏa hay chưa (để hiển thị trên chart).</summary>
     public IReadOnlyList<(string Name, bool Ok)> LongConditions(IndicatorSnapshot x) => Conditions(Side.Long, x);
 
@@ -244,7 +302,26 @@ public sealed class MacdTrendStrategy(StrategySettings s)
     public static string? Trigger(Side side, IndicatorSnapshot x, StrategySettings s)
     {
         bool isLong = side == Side.Long;
-        if (s.EntryMode is EntryModes.Window or EntryModes.Combo)
+        string mode = EffectiveMode(x, s);
+        if (mode == EntryModes.Breakout)
+        {
+            double level = isLong ? x.DonHigh : x.DonLow;
+            return (isLong ? x.Close > level : x.Close < level)
+                ? $"Phá {(isLong ? "đỉnh" : "đáy")} {s.BreakoutLookback} nến ({level:N2}): nến đóng cửa {x.Close:N2} " +
+                  $"{(isLong ? "trên" : "dưới")} mức đó, lực {(isLong ? "mua" : "bán")} đủ mạnh để mở rộng xu hướng"
+                : null;
+        }
+        if (mode == EntryModes.MeanRev)
+        {
+            bool reject = isLong
+                ? x.Low <= x.BbLower && x.Close > x.BbLower
+                : x.High >= x.BbUpper && x.Close < x.BbUpper;
+            return reject
+                ? $"Giá chạm dải Bollinger {(isLong ? "dưới" : "trên")} ({(isLong ? x.BbLower : x.BbUpper):N2}) rồi đóng cửa " +
+                  $"quay lại trong dải: bị từ chối ở biên của vùng đi ngang"
+                : null;
+        }
+        if (mode is EntryModes.Window or EntryModes.Combo)
         {
             int since = isLong ? x.BarsSinceCrossUp : x.BarsSinceCrossDown;
             if (since < s.SignalWindow && (isLong ? x.Hist > 0 : x.Hist < 0))
@@ -252,7 +329,7 @@ public sealed class MacdTrendStrategy(StrategySettings s)
                     ? $"MACD vừa cắt {(isLong ? "lên" : "xuống")} 0 ngay nến này"
                     : $"MACD cắt {(isLong ? "lên" : "xuống")} 0 cách đây {since} nến, histogram vẫn {(isLong ? "dương" : "âm")}";
         }
-        if (s.EntryMode is EntryModes.Pullback or EntryModes.Combo)
+        if (mode is EntryModes.Pullback or EntryModes.Combo)
         {
             int touch = isLong ? x.BarsSinceTouchLong : x.BarsSinceTouchShort;
             bool bounce = isLong
@@ -268,8 +345,56 @@ public sealed class MacdTrendStrategy(StrategySettings s)
         return null;
     }
 
-    private List<(string Name, bool Ok)> Conditions(Side side, IndicatorSnapshot x) =>
-        s.EntryMode == EntryModes.Classic ? ClassicConditions(side, x) : RoleConditions(side, x);
+    /// <summary>Danh sách điều kiện của chế độ đang dùng ở nến này (công khai để ghi chú lệnh dùng lại).</summary>
+    public List<(string Name, bool Ok)> Conditions(Side side, IndicatorSnapshot x) => EffectiveMode(x, s) switch
+    {
+        EntryModes.Classic => ClassicConditions(side, x),
+        EntryModes.MeanRev => MeanRevConditions(side, x),
+        EntryModes.Breakout => BreakoutConditions(side, x),
+        _ => RoleConditions(side, x),
+    };
+
+    /// <summary>R:R và TP đủ bù phí — dùng chung cho mọi chế độ.</summary>
+    private List<(string Name, bool Ok)> WorthConditions(Side side, IndicatorSnapshot x)
+    {
+        var plan = x.IsReady ? Plan(side, x) : null;
+        double tpPct = plan is null ? 0 : Math.Abs(plan.TakeProfit / plan.Entry - 1);
+        return
+        [
+            ($"R:R ≥ {s.MinRR:0.0#}", plan is not null && plan.RiskReward >= s.MinRR),
+            ($"TP ≥ {s.MinTpFeeMultiple:0.#}× phí", tpPct >= s.MinTpFeeMultiple * 2 * s.FeePct),
+        ];
+    }
+
+    /// <summary>Breakout: có xu hướng → đúng chiều EMA → phá đỉnh/đáy N nến → chưa đuổi giá quá xa (RSI) → đáng vào.</summary>
+    private List<(string Name, bool Ok)> BreakoutConditions(Side side, IndicatorSnapshot x)
+    {
+        bool isLong = side == Side.Long;
+        return
+        [
+            ($"Có xu hướng (ADX ≥ {s.AdxMin:F0}, CHOP ≤ {s.ChopMax:0.#})", !IsSideway(x, s)),
+            ($"Xu hướng {(isLong ? "tăng" : "giảm")}: EMA{s.FastEma} {(isLong ? ">" : "<")} EMA{s.SlowEma}",
+                isLong ? x.EmaFast > x.EmaSlow : x.EmaFast < x.EmaSlow),
+            ($"Phá {(isLong ? "đỉnh" : "đáy")} {s.BreakoutLookback} nến", Trigger(side, x, s) is not null),
+            (isLong ? $"RSI < {s.BreakoutRsiMax:F0}" : $"RSI > {100 - s.BreakoutRsiMax:F0}",
+                isLong ? x.Rsi < s.BreakoutRsiMax : x.Rsi > 100 - s.BreakoutRsiMax),
+            .. WorthConditions(side, x),
+        ];
+    }
+
+    /// <summary>MeanRev: chỉ khi đi ngang → chạm biên Bollinger rồi bị từ chối → RSI quá mua/bán → đáng vào.</summary>
+    private List<(string Name, bool Ok)> MeanRevConditions(Side side, IndicatorSnapshot x)
+    {
+        bool isLong = side == Side.Long;
+        return
+        [
+            ($"Đi ngang (ADX < {s.AdxMin:F0} hoặc CHOP > {s.ChopMax:0.#})", IsSideway(x, s)),
+            ($"Chạm dải Bollinger {(isLong ? "dưới" : "trên")} rồi quay vào", Trigger(side, x, s) is not null),
+            (isLong ? $"RSI < {s.MeanRevRsiLong:F0} (quá bán)" : $"RSI > {s.MeanRevRsiShort:F0} (quá mua)",
+                isLong ? x.Rsi < s.MeanRevRsiLong : x.Rsi > s.MeanRevRsiShort),
+            .. WorthConditions(side, x),
+        ];
+    }
 
     /// <summary>
     /// Mỗi nhóm chỉ báo một vai trò, không lặp nhau:
@@ -285,7 +410,7 @@ public sealed class MacdTrendStrategy(StrategySettings s)
         bool isLong = side == Side.Long;
         var plan = x.IsReady ? Plan(side, x) : null;
         double tpPct = plan is null ? 0 : Math.Abs(plan.TakeProfit / plan.Entry - 1);
-        string triggerName = s.EntryMode switch
+        string triggerName = EffectiveMode(x, s) switch
         {
             EntryModes.Window => $"MACD cắt {(isLong ? "lên" : "xuống")} ≤ {s.SignalWindow} nến",
             EntryModes.Pullback => $"Pullback EMA{s.FastEma}",

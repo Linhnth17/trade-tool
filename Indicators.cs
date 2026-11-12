@@ -236,7 +236,11 @@ public sealed record IndicatorSnapshot(
     int BarsSinceCrossUp,     // số nến từ lần MACD histogram cắt lên 0 gần nhất (0 = chính nến này)
     int BarsSinceCrossDown,
     int BarsSinceTouchLong,   // số nến từ lần giá (đáy nến) chạm/xuyên EMA nhanh gần nhất — nhịp hồi trong xu hướng tăng
-    int BarsSinceTouchShort)  // số nến từ lần đỉnh nến chạm/vượt EMA nhanh — nhịp hồi trong xu hướng giảm
+    int BarsSinceTouchShort,  // số nến từ lần đỉnh nến chạm/vượt EMA nhanh — nhịp hồi trong xu hướng giảm
+    // ── Cho Breakout / MeanRev ──
+    double BbMid,             // đường giữa Bollinger (SMA) — mục tiêu chốt lời của MeanRev
+    double DonHigh,           // đỉnh cao nhất BreakoutLookback nến TRƯỚC đó (kênh Donchian)
+    double DonLow)            // đáy thấp nhất BreakoutLookback nến trước đó
 {
     public const int Never = 9999;
 
@@ -252,6 +256,7 @@ public sealed class IndicatorSeries
     private readonly double[] _emaFast, _emaSlow, _macd, _signal, _hist, _rsi, _atr, _adx, _pdi, _mdi, _chop,
         _bbUp, _bbLo, _volRatio, _swingLow, _swingHigh, _rangeHigh, _rangeLow;
     private readonly int[] _sinceCrossUp, _sinceCrossDown, _sinceTouchLong, _sinceTouchShort;
+    private readonly double[] _bbMid, _donHigh, _donLow;
 
     public IndicatorSeries(IReadOnlyList<Candle> candles, StrategySettings s)
     {
@@ -274,6 +279,9 @@ public sealed class IndicatorSeries
         _swingHigh = Indicators.RollingMax(high, s.SwingLookback);
         _rangeHigh = Indicators.RollingMax(high, s.RangeLookback, skip: 1);
         _rangeLow = Indicators.RollingMin(low, s.RangeLookback, skip: 1);
+        _bbMid = Indicators.Sma(close, s.BbPeriod);
+        _donHigh = Indicators.RollingMax(high, s.BreakoutLookback, skip: 1);
+        _donLow = Indicators.RollingMin(low, s.BreakoutLookback, skip: 1);
 
         // Đếm số nến kể từ sự kiện gần nhất (để điểm vào không bắt buộc rơi đúng một nến)
         int n = candles.Count;
@@ -317,5 +325,6 @@ public sealed class IndicatorSeries
         _candles[i].Open,
         i > 0 ? _candles[i - 1].High : double.NaN,
         i > 0 ? _candles[i - 1].Low : double.NaN,
-        _sinceCrossUp[i], _sinceCrossDown[i], _sinceTouchLong[i], _sinceTouchShort[i]);
+        _sinceCrossUp[i], _sinceCrossDown[i], _sinceTouchLong[i], _sinceTouchShort[i],
+        _bbMid[i], _donHigh[i], _donLow[i]);
 }

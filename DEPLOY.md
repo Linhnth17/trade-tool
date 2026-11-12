@@ -1,7 +1,8 @@
 # Chạy bot 24/7 miễn phí trên Render
 
-Bot chạy dạng Docker, dashboard có địa chỉ web công khai. Giao dịch giả lập chạy liên tục không nghỉ (`--continuous`),
-mọi lệnh ghi vào **một** file Excel `reports/BTCUSDT.P_5m_all.xlsx`. Dữ liệu giá lấy từ OKX (`--exchange okx`).
+Bot chạy dạng Docker, dashboard có địa chỉ web công khai. Theo dõi 10 coin OKX Futures (BTC, ETH, SOL, XRP, DOGE,
+BNB, ADA, AVAX, LINK, SUI) trên nến 1h với chiến lược Breakout, một tài khoản giả lập chung. Giao dịch giả lập chạy
+liên tục không nghỉ (`--continuous`), mọi lệnh mọi coin ghi vào **một** file Excel `reports/OKX_10coin_1h_all.xlsx`.
 
 ## 1. Đưa code lên GitHub
 
@@ -40,8 +41,11 @@ Gói free có 750 giờ/tháng, đủ cho 1 app chạy liên tục cả tháng (
 Sửa dòng `CMD` cuối `Dockerfile` rồi push lại (Render tự deploy lại), ví dụ:
 
 ```
-CMD ["BTCUSDT.P", "5m", "--continuous", "--capital", "1000", "--stake", "10", "--leverage", "100", "--headless"]
+CMD ["1h", "--continuous", "--capital", "1000", "--stake", "10", "--leverage", "100", "--headless", "--set", "EntryMode=Breakout"]
 ```
+
+Chọn coin khác: thêm `"--coins", "BTC,ETH,SOL"`. So sánh chiến lược trước khi đổi: chạy `dotnet run -- --research`
+trên máy (10 coin × 15m/30m/1h × các chiến lược, có tính phí).
 
 Hoặc trên Render: service → **Settings → Docker Command**.
 

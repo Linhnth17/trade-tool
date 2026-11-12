@@ -4,6 +4,7 @@ obj/
 .vs/
 *.user
 reports/
+cache/
 
 # Logs
 logs

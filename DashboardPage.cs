@@ -57,7 +57,7 @@ public static class DashboardPage
   table { width: 100%; border-collapse: collapse; white-space: nowrap; }
   th, td { padding: 7px 10px; border-bottom: 1px solid var(--border); text-align: right; }
   th { color: var(--muted); font-size: 12px; font-weight: 600; }
-  th:nth-child(-n+3), td:nth-child(-n+3) { text-align: left; }
+  th:nth-child(-n+4), td:nth-child(-n+4) { text-align: left; }
   .warnbox { margin-top: 10px; padding: 8px 10px; border-radius: 8px; font-size: 12px;
              background: rgba(234,179,8,.08); color: var(--warn); border: 1px solid rgba(234,179,8,.25); }
   footer { padding: 0 20px 20px; color: var(--muted); font-size: 12px; }
@@ -102,6 +102,24 @@ public static class DashboardPage
   .toast.long { border-left-color: var(--up); } .toast.short { border-left-color: var(--down); }
   .toast b { display: block; margin-bottom: 2px; }
   @keyframes slide { from { transform: translateY(10px); opacity: 0; } }
+
+  /* ── Thanh chọn coin ── */
+  .coinbar { display: flex; gap: 8px; overflow-x: auto; padding: 10px 20px; border-bottom: 1px solid var(--border);
+             scrollbar-width: thin; }
+  .coin { flex: 0 0 auto; display: grid; grid-template-columns: auto auto; gap: 2px 10px; align-items: baseline;
+          padding: 8px 12px; border-radius: 10px; border: 1px solid var(--border); background: var(--panel);
+          color: var(--text); cursor: pointer; font: inherit; text-align: left; min-width: 150px; }
+  .coin:hover { border-color: #33405a; }
+  .coin.active { border-color: var(--accent); background: rgba(56,189,248,.08); }
+  .coin .c-name { font-weight: 700; display: flex; align-items: center; gap: 6px; }
+  .coin .c-price { text-align: right; }
+  .coin .c-chg { font-size: 12px; }
+  .coin .c-reg { font-size: 11px; text-align: right; }
+  .pdot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+  .pdot.long { background: var(--up); } .pdot.short { background: var(--down); }
+  .accent { color: var(--accent); }
+  .link { cursor: pointer; text-decoration: underline dotted; }
+  .pos-item + .pos-item { margin-top: 18px; padding-top: 18px; border-top: 1px solid var(--border); }
   @media (max-width: 900px) {
     main { grid-template-columns: 1fr; padding: 12px 16px; }
     header { padding: 12px 16px; }
@@ -119,6 +137,7 @@ public static class DashboardPage
   <span class="spacer"></span>
   <span class="sub num"><span class="live-dot" id="dot"></span><span id="clock"></span></span>
 </header>
+<nav class="coinbar" id="coinbar" aria-label="Chọn coin"></nav>
 
 <main>
   <div class="card" id="chart"></div>
@@ -144,21 +163,17 @@ public static class DashboardPage
 
   <div class="card wide">
     <div class="tabs"><span class="tab">Vị thế (<span id="posCount">0</span>)</span></div>
-    <div id="posMain" class="muted">Không có vị thế đang mở.</div>
-    <details class="note" id="noteBox" hidden>
-      <summary>📝 Ghi chú: vì sao vào lệnh, vì sao đặt SL / TP ở đó</summary>
-      <div class="note-body" id="noteBody"></div>
-    </details>
+    <div id="posList" class="muted">Không có vị thế đang mở.</div>
   </div>
 
   <div class="card trades">
-    <h3>Lệnh trong phiên</h3>
+    <h3>Lệnh trong phiên (mọi coin)</h3>
     <table class="num">
       <thead><tr>
-        <th>#</th><th>Chiều</th><th>Vào lúc</th><th>Giá vào</th><th>TP</th><th>SL</th><th>R:R</th><th>Thanh lý</th>
+        <th>#</th><th>Coin</th><th>Chiều</th><th>Vào lúc</th><th>Giá vào</th><th>TP</th><th>SL</th><th>R:R</th><th>Thanh lý</th>
         <th>Ra lúc</th><th>Giá ra</th><th>Kết quả</th><th>Phí</th><th>Lãi/lỗ</th><th></th>
       </tr></thead>
-      <tbody id="trades"><tr><td colspan="14" class="muted">Chưa có lệnh.</td></tr></tbody>
+      <tbody id="trades"><tr><td colspan="15" class="muted">Chưa có lệnh.</td></tr></tbody>
     </table>
   </div>
 </main>
@@ -195,11 +210,24 @@ const emaSlow = chart.addLineSeries({ color: '#a855f7', lineWidth: 1, priceLineV
 const regimeBars = chart.addHistogramSeries({ priceScaleId: 'regime', priceLineVisible: false, lastValueVisible: false });
 chart.priceScale('regime').applyOptions({ scaleMargins: { top: 0.95, bottom: 0 }, visible: false });
 
-let firstTime = null, lastTime = null, lineKey = '', lines = [];
+let firstTime = null, lastTime = null, lineKey = '', lines = [], chartCoin = null;
+let coin = (() => { try { return localStorage.getItem('coin') || ''; } catch { return ''; } })();
+// Số chữ số thập phân theo độ lớn giá: BTC 2, XRP/ADA 4, coin rất rẻ 6
+const pdec = v => !isFinite(v) ? 2 : Math.abs(v) >= 100 ? 2 : Math.abs(v) >= 1 ? 4 : 6;
+const px = v => fmt(v, pdec(v));
+
+function selectCoin(c) {
+  if (!c || c === coin) return;
+  coin = c;
+  try { localStorage.setItem('coin', c); } catch {}
+  renderCoinbar(lastOverview);
+  poll(true);
+}
 
 function priceLines(st) {
-  const p = st.position, o = st.session && st.session.open;
-  const key = p ? [p.side, p.entry, p.tp, p.sl, o && o.liq].join('|') : '';
+  const p = st.position;
+  const acct = (st.positions || []).find(x => x.coin === st.coin && x.inSession);
+  const key = p ? [st.coin, p.side, p.entry, p.tp, p.sl, acct && acct.liq].join('|') : st.coin;
   if (key === lineKey) return;
   lines.forEach(l => candles.removePriceLine(l));
   lines = [];
@@ -210,18 +238,26 @@ function priceLines(st) {
   add(p.tp, '#22c55e', 'TP');
   add(p.entry, '#38bdf8', 'Vào ' + p.side, 2);
   add(p.sl, '#ef4444', 'SL');
-  if (o && isFinite(o.liq)) add(o.liq, '#f97316', 'Thanh lý', 1);
+  if (acct && isFinite(acct.liq)) add(acct.liq, '#f97316', 'Thanh lý', 1);
 }
 
 function render(st) {
-  // ── Chart ──
+  // ── Chart ── (đổi coin thì nạp lại toàn bộ dữ liệu + đổi số chữ số thập phân của trục giá)
+  if (st.coin !== chartCoin) {
+    const d = pdec(st.price);
+    candles.applyOptions({ priceFormat: { type: 'price', precision: d, minMove: Math.pow(10, -d) } });
+    chartCoin = st.coin; firstTime = null; lastTime = null; lineKey = '';
+  }
   const shift = c => ({ ...c, time: c.time + TZ });
   const first = st.candles[0].time + TZ, last = st.candles[st.candles.length - 1].time + TZ;
   if (first !== firstTime || last < lastTime || last - lastTime > 86400) {
+    const reset = firstTime === null;
     candles.setData(st.candles.map(shift));
     emaFast.setData(st.emaFast.map(shift));
     emaSlow.setData(st.emaSlow.map(shift));
     regimeBars.setData(st.regimeBars.map(shift));
+    // mới mở / đổi coin: xem 150 nến gần nhất (kéo / cuộn chart để xem xa hơn)
+    if (reset) chart.timeScale().setVisibleLogicalRange({ from: st.candles.length - 150, to: st.candles.length + 5 });
   } else {
     st.regimeBars.filter(c => c.time + TZ >= lastTime).forEach(c => regimeBars.update(shift(c)));
     // chỉ cập nhật nến cuối (và nến mới nếu vừa sang nến) để không mất vị trí zoom
@@ -234,63 +270,63 @@ function render(st) {
   priceLines(st);
 
   // ── Header ──
-  document.title = `${fmt(st.price)} · ${st.symbol}`;
+  document.title = `${px(st.price)} · ${st.symbol}`;
   $('sym').textContent = st.symbol;
-  $('price').textContent = fmt(st.price);
+  $('price').textContent = px(st.price);
   $('price').className = 'price num ' + (st.change >= 0 ? 'up' : 'down');
   $('chg').innerHTML = `<span class="${cls(st.change)}">${pct(st.change)}</span> <span class="muted">nến này</span>`;
   $('regime').textContent = (st.regime.sideway ? '⏸ ' : '📈 ') + st.regime.label;
   $('regime').style.color = st.regime.sideway ? 'var(--warn)' : 'var(--accent)';
-  $('mkt').textContent = `${st.market} · ${st.interval} · ${st.settings.name}`;
+  $('mkt').textContent = `${st.market} · ${st.interval} · ${st.settings.name} / ${st.settings.mode}`;
 
-  // ── Lệnh hiện tại ──
+  // ── Lệnh hiện tại của coin đang xem ──
   const p = st.position, pv = st.preview, b = $('banner');
   if (p) {
     b.className = 'banner ' + (p.side === 'LONG' ? 'long' : 'short');
-    b.innerHTML = `● ĐANG ${p.side} <span style="float:right" class="${cls(p.pnl)}">${pct(p.pnl)}</span>`;
+    b.innerHTML = `● ${esc(st.coin)} ĐANG ${p.side} <span style="float:right" class="${cls(p.pnl)}">${pct(p.pnl)}</span>`;
     $('posKv').innerHTML = `
       <span>Vào lúc</span><span>${hhmm((p.entryTime) * 1000)}</span>
-      <span>Giá vào</span><span>${fmt(p.entry)}</span>
-      <span>Take profit</span><span class="up">${fmt(p.tp)} (${pct(p.tp / p.entry - 1)})</span>
-      <span>Stop loss</span><span class="down">${fmt(p.sl)} (${pct(p.sl / p.entry - 1)})</span>
+      <span>Giá vào</span><span>${px(p.entry)}</span>
+      <span>Take profit</span><span class="up">${px(p.tp)} (${pct(p.tp / p.entry - 1)})</span>
+      <span>Stop loss</span><span class="down">${px(p.sl)} (${pct(p.sl / p.entry - 1)})</span>
       <span>R:R</span><span>1:${p.rr.toFixed(2)}</span>
       <span>Đóng lệnh khi</span><span>chạm TP hoặc SL</span>`;
   } else if (pv && pv.type === 'open') {
     b.className = 'banner alert';
-    b.textContent = `⚡ SẮP CÓ TÍN HIỆU ${pv.side} — đang chờ xác nhận`;
+    b.textContent = `⚡ ${st.coin}: SẮP CÓ TÍN HIỆU ${pv.side} — đang chờ xác nhận`;
     $('posKv').innerHTML = `
-      <span>Giá vào dự kiến</span><span>${fmt(pv.price)}</span>
-      <span>Take profit</span><span class="up">${fmt(pv.tp)} (${pct(pv.tp / pv.price - 1)})</span>
-      <span>Stop loss</span><span class="down">${fmt(pv.sl)} (${pct(pv.sl / pv.price - 1)})</span>
+      <span>Giá vào dự kiến</span><span>${px(pv.price)}</span>
+      <span>Take profit</span><span class="up">${px(pv.tp)} (${pct(pv.tp / pv.price - 1)})</span>
+      <span>Stop loss</span><span class="down">${px(pv.sl)} (${pct(pv.sl / pv.price - 1)})</span>
       <span>R:R</span><span>1:${fmt(pv.rr)}</span>`;
-  } else if (st.regime.sideway) {
+  } else if (st.regime.sideway && !/Bollinger/.test(st.regime.label)) {
     b.className = 'banner wait';
-    b.textContent = '⏸ Thị trường đang SIDEWAY: tạm dừng vào lệnh';
+    b.textContent = `⏸ ${st.coin} đang SIDEWAY: tạm dừng vào lệnh`;
     $('posKv').innerHTML = `<span>Lý do</span><span>${esc(st.regime.label)}</span>`;
   } else {
     b.className = 'banner wait';
-    b.textContent = '⏳ Chưa có lệnh: chờ đủ điều kiện LONG hoặc SHORT';
+    b.textContent = `⏳ ${st.coin}: chưa có lệnh, chờ đủ điều kiện LONG hoặc SHORT`;
     $('posKv').innerHTML = '';
   }
 
   // ── Điều kiện ──
   const row = (label, list) => `<div class="cond"><b>${label}</b>${list.map(c =>
-    `<span class="pill ${c.ok ? 'ok' : ''}">${c.ok ? '✓' : '✗'} ${c.name}</span>`).join('')}</div>`;
+    `<span class="pill ${c.ok ? 'ok' : ''}">${c.ok ? '✓' : '✗'} ${esc(c.name)}</span>`).join('')}</div>`;
   $('conds').innerHTML = row('LONG', st.longConditions) + row('SHORT', st.shortConditions);
   const i = st.indicators;
   $('ind').innerHTML = `
-    <span style="color:#eab308">EMA${st.settings.fast}</span><span>${fmt(i.emaFast)}</span>
-    <span style="color:#a855f7">EMA${st.settings.slow}</span><span>${fmt(i.emaSlow)}</span>
-    <span>MACD hist</span><span class="${cls(i.hist)}">${fmt(i.hist)}</span>
+    <span style="color:#eab308">EMA${st.settings.fast}</span><span>${px(i.emaFast)}</span>
+    <span style="color:#a855f7">EMA${st.settings.slow}</span><span>${px(i.emaSlow)}</span>
+    <span>MACD hist</span><span class="${cls(i.hist)}">${fmt(i.hist, pdec(st.price) + 1)}</span>
     <span>RSI</span><span>${fmt(i.rsi, 1)}</span>
-    <span>ATR</span><span>${fmt(i.atr)}</span>
+    <span>ATR</span><span>${px(i.atr)}</span>
     <span>ADX (độ mạnh xu hướng)</span><span class="${i.adx >= st.settings.adxMin ? 'up' : 'warn'}">${fmt(i.adx, 1)}</span>
     <span>+DI / −DI</span><span><span class="up">${fmt(i.plusDi, 1)}</span> / <span class="down">${fmt(i.minusDi, 1)}</span></span>
     <span>Choppiness (đi ngang)</span><span class="${i.chop <= st.settings.chopMax ? 'up' : 'warn'}">${fmt(i.chop, 1)}</span>
     <span>Volume / TB</span><span>${fmt(i.vol, 2)}×</span>
     <span>Độ rộng Bollinger</span><span>${pct(i.bbWidth).replace('+', '')}</span>`;
 
-  // ── Phiên chạy thử ──
+  // ── Phiên chạy thử (tài khoản chung mọi coin) ──
   const s = st.session;
   if (s) {
     const change = s.equity / s.capital - 1, total = (s.end - s.start) / 1000;
@@ -301,112 +337,132 @@ function render(st) {
       <div class="num"><span class="${cls(change)}">${pct(change, 3)}</span>
         <span class="muted"> so với vốn ${fmt(s.capital)}$</span></div>
       ${s.continuous
-        ? `<div class="muted num" style="margin-top:8px">Chạy liên tục từ ${hhmm(s.start)} (${esc(s.uptime)}) · ${s.totalTrades} lệnh, tất cả lưu trong 1 file Excel</div>`
+        ? `<div class="muted num" style="margin-top:8px">Chạy liên tục từ ${hhmm(s.start)} (${esc(s.uptime)}) · ${s.totalTrades} lệnh, tất cả coin lưu trong 1 file Excel</div>`
         : `<div class="bar"><div style="width:${(done * 100).toFixed(1)}%"></div></div>
-           <div class="muted num">${s.remaining > 0 ? 'Còn ' + dur(s.remaining) : s.open ? 'Hết giờ — chờ lệnh đang mở chạm TP/SL' : 'Đã kết thúc'} · ${hhmm(s.start)} → ${hhmm(s.end)}</div>`}
+           <div class="muted num">${s.remaining > 0 ? 'Còn ' + dur(s.remaining) : s.openCount ? 'Hết giờ — chờ lệnh đang mở chạm TP/SL' : 'Đã kết thúc'} · ${hhmm(s.start)} → ${hhmm(s.end)}</div>`}
       <div class="kv num">
-        <span>Mỗi lệnh</span><span>${fmt(s.stake)}$ × ${s.leverage}x = ${fmt(s.stake * s.leverage)}$</span>
+        <span>Mỗi lệnh</span><span>${fmt(s.stake)}$ × tối đa ${s.leverage}x</span>
         <span>Phí 1 lệnh (2 chiều)</span><span>~${fmt(s.stake * s.leverage * s.fee * 2)}$</span>
         <span>Thanh lý khi giá ngược</span><span class="warn">~${(liqMove * 100).toFixed(2)}%</span>
         <span>Đã chốt</span><span class="${cls(s.pnl)}">${usd(s.pnl, 2)}</span>
         <span>Thắng / Thua</span><span>${s.wins} / ${s.losses}</span>
-        ${s.open ? `<span>Đang mở</span><span class="${cls(s.open.unrealized)}">${s.open.side} ${usd(s.open.unrealized, 2)}</span>` : ''}
+        <span>Đang mở</span><span>${s.openCount} lệnh</span>
       </div>
-      ${s.leverage >= 20 ? `<div class="warnbox">Đòn bẩy ${s.leverage}x: giá đi ngược ~${(liqMove * 100).toFixed(2)}% là mất hết ${fmt(s.stake)}$ của lệnh.</div>` : ''}
+      ${s.leverage >= 20 ? `<div class="warnbox">Đòn bẩy ${s.leverage}x: giá đi ngược ~${(liqMove * 100).toFixed(2)}% là mất hết ${fmt(s.stake)}$ của lệnh. Coin nào sàn chỉ cho tối đa thấp hơn thì dùng mức đó.</div>` : ''}
       <a class="btn ${s.hasReport ? '' : 'disabled'}" href="/report.xlsx">⬇ Tải báo cáo Excel</a>
-      <a class="btn" style="background:var(--panel-2);color:var(--text)" href="/reports">Các phiên trước</a>`;
+      <a class="btn" style="background:var(--panel-2);color:var(--text)" href="/reports">Các báo cáo</a>`;
 
     $('trades').innerHTML = s.trades.length ? s.trades.map(t => `
-      <tr>
+      <tr ${t.coin === st.coin ? 'style="background:rgba(56,189,248,.05)"' : ''}>
         <td>${t.no}</td>
+        <td><span class="link" data-coin="${esc(t.coin)}">${esc(t.coin)}</span></td>
         <td class="${t.side === 'LONG' ? 'up' : 'down'}">${t.side === 'LONG' ? 'MUA / LONG' : 'BÁN / SHORT'}</td>
         <td>${hhmm(t.entryTime)}</td>
-        <td>${fmt(t.entry)}</td><td class="up">${fmt(t.tp)}</td><td class="down">${fmt(t.sl)}</td>
+        <td>${px(t.entry)}</td><td class="up">${px(t.tp)}</td><td class="down">${px(t.sl)}</td>
         <td>1:${fmt(t.rr)}</td>
-        <td class="warn">${fmt(t.liq)}</td>
-        <td>${hhmm(t.exitTime)}</td><td>${fmt(t.exit)}</td>
+        <td class="warn">${px(t.liq)}</td>
+        <td>${hhmm(t.exitTime)}</td><td>${px(t.exit)}</td>
         <td class="${t.outcome === 'TP' ? 'up' : t.outcome === 'SL' || t.outcome === 'THANH LÝ' ? 'down' : 'warn'}">${t.outcome}</td>
         <td>${fmt(t.fees, 4)}$</td>
         <td class="${cls(t.pnl)}">${t.pnl == null ? '—' : usd(t.pnl)}</td>
-        <td><button class="btn-sm" onclick="toggleNote(${t.no})">${expanded.has(t.no) ? 'Ẩn' : 'Ghi chú'}</button></td>
-      </tr>${expanded.has(t.no) ? `<tr class="note-row"><td colspan="14"><div class="note-body" style="padding:6px 0">${notesHtml(t.notes)}</div></td></tr>` : ''}`).join('')
-      : '<tr><td colspan="14" class="muted">Chưa có lệnh nào trong phiên.</td></tr>';
+        <td><button class="btn-sm" data-note="${t.no}">${expanded.has(t.no) ? 'Ẩn' : 'Ghi chú'}</button></td>
+      </tr>${expanded.has(t.no) ? `<tr class="note-row"><td colspan="15"><div class="note-body" style="padding:6px 0">${notesHtml(t.notes)}</div></td></tr>` : ''}`).join('')
+      : '<tr><td colspan="15" class="muted">Chưa có lệnh nào trong phiên.</td></tr>';
     notifyTrades(s.trades);
   }
 
-  renderPosition(st);
+  renderPositions(st);
   $('note').textContent = st.note + ' · Giao dịch giả lập, không phải lời khuyên đầu tư.';
 }
 
-// ── Vị thế kiểu Binance ──
-const esc = v => String(v).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+// ── Vị thế kiểu Binance (mọi coin) ──
+const esc = v => String(v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const notesHtml = notes => notes.map(n =>
   `<div class="note-sec"><h4>${esc(n.Title)}</h4><ul>${n.Lines.map(l => `<li>${esc(l)}</li>`).join('')}</ul></div>`).join('');
 const expanded = new Set();
-function toggleNote(no) { expanded.has(no) ? expanded.delete(no) : expanded.add(no); lastState && render(lastState); }
 
-let posKey = null, firstPoll = true, lastState = null;
-const noteBox = $('noteBox');
-try { noteBox.open = localStorage.getItem('noteOpen') !== '0'; } catch { noteBox.open = true; }
-noteBox.addEventListener('toggle', () => { try { localStorage.setItem('noteOpen', noteBox.open ? '1' : '0'); } catch {} });
-
-function renderPosition(st) {
-  const p = st.binance;
-  $('posCount').textContent = p ? 1 : 0;
-  if (!p) {
-    $('posMain').innerHTML = '<span class="muted">Không có vị thế đang mở. Khi có tín hiệu, lệnh sẽ hiện ở đây kèm TP/SL và ghi chú.</span>';
-    noteBox.hidden = true;
-    if (posKey && !firstPoll && !(st.session)) toast('Đã đóng vị thế', '', '');
-    posKey = null;
-    return;
+// Bấm tên coin (bảng lệnh, vị thế) → xem chart coin đó; bấm "Ghi chú" → mở/đóng ghi chú lệnh
+document.addEventListener('click', e => {
+  const c = e.target.closest('[data-coin]');
+  if (c) { selectCoin(c.dataset.coin); return; }
+  const n = e.target.closest('[data-note]');
+  if (n) {
+    const no = +n.dataset.note;
+    expanded.has(no) ? expanded.delete(no) : expanded.add(no);
+    lastState && render(lastState);
   }
+});
+
+let firstPoll = true, lastState = null;
+const openNotes = new Set();     // ghi chú vị thế nào đang mở (giữ nguyên khi trang tự cập nhật)
+const closedNotes = new Set();   // ghi chú người dùng đã đóng
+
+function positionCard(p) {
   const isLong = p.side === 'LONG', dir = isLong ? 1 : -1;
-  const key = p.side + p.entryTime;
+  const key = p.coin + p.side + p.entryTime;
   // vị trí trên thanh SL → TP
   const span = p.tp - p.sl, at = v => Math.min(100, Math.max(0, (v - p.sl) / span * 100));
   const toTp = (p.tp - p.mark) * dir / p.mark, toSl = (p.mark - p.sl) * dir / p.mark;
-
-  $('posMain').innerHTML = `
+  const open = openNotes.has(key) || (!closedNotes.has(key) && openNotes.size === 0);
+  return `<div class="pos-item">
     <div class="pos-head">
       <span class="sidebar" style="background:${isLong ? 'var(--up)' : 'var(--down)'}"></span>
-      <b>${esc(st.symbol)}</b><span class="sub">Vĩnh cửu</span>
+      <b class="link" data-coin="${esc(p.coin)}">${esc(p.symbol)}</b><span class="sub">Vĩnh cửu</span>
       <span class="tag ${isLong ? 'long' : 'short'}">${isLong ? 'MUA / LONG' : 'BÁN / SHORT'}</span>
       <span class="tag">Isolated ${p.leverage}x</span>
       <span class="tag ${p.inSession ? 'accent' : ''}">${p.inSession ? 'Lệnh của phiên thử' : 'Ngoài phiên thử (không tính vào kết quả)'}</span>
       <span class="muted">Vào lúc ${hhmm(p.entryTime)}</span>
     </div>
     <div class="pos-grid num">
-      <div><div class="lbl">Kích thước</div><div class="val ${isLong ? 'up' : 'down'}">${dir * p.qty > 0 ? '' : '-'}${p.qty.toFixed(4)} BTC</div>
+      <div><div class="lbl">Kích thước</div><div class="val ${isLong ? 'up' : 'down'}">${isLong ? '' : '-'}${fmt(p.qty, p.qty >= 100 ? 1 : 4)} ${esc(p.coin)}</div>
         <div class="small">${fmt(p.notional)} USDT</div></div>
-      <div><div class="lbl">Giá vào</div><div class="val">${fmt(p.entry)}</div></div>
-      <div><div class="lbl">Giá hiện tại</div><div class="val">${fmt(p.mark)}</div>
+      <div><div class="lbl">Giá vào</div><div class="val">${px(p.entry)}</div></div>
+      <div><div class="lbl">Giá hiện tại</div><div class="val">${px(p.mark)}</div>
         <div class="small ${cls(dir * (p.mark - p.entry))}">${pct(dir * (p.mark / p.entry - 1))} so với giá vào</div></div>
-      <div><div class="lbl">Giá thanh lý</div><div class="val warn">${fmt(p.liq)}</div>
+      <div><div class="lbl">Giá thanh lý</div><div class="val warn">${px(p.liq)}</div>
         <div class="small">cách ${pct(Math.abs(p.liq / p.mark - 1)).replace('+', '')}</div></div>
       <div><div class="lbl">Ký quỹ</div><div class="val">${fmt(p.margin)} USDT</div><div class="small">Isolated</div></div>
       <div><div class="lbl">PNL (ROE %)</div>
         <div class="pnl-big ${cls(p.pnl)}">${usd(p.pnl, 2)} (${pct(p.roe)})</div>
         <div class="small">Nếu đóng ngay, sau phí: ${usd(p.net, 2)}</div></div>
       <div><div class="lbl">TP / SL · R:R 1:${p.rr.toFixed(2)}</div>
-        <div class="val"><span class="up">${fmt(p.tp)}</span> / <span class="down">${fmt(p.sl)}</span></div>
+        <div class="val"><span class="up">${px(p.tp)}</span> / <span class="down">${px(p.sl)}</span></div>
         <div class="small"><span class="up">${pct(dir * (p.tp / p.entry - 1))} (+${fmt(p.tpUsd)}$)</span> /
           <span class="down">${pct(dir * (p.sl / p.entry - 1))} (-${fmt(p.slUsd)}$)</span></div></div>
     </div>
     <div class="range" style="--e:${at(p.entry)}%">
-      <span class="lab l down">SL ${fmt(p.sl)} · còn ${pct(toSl).replace('+', '')}</span>
+      <span class="lab l down">SL ${px(p.sl)} · còn ${pct(toSl).replace('+', '')}</span>
       <span class="mk ent" style="left:${at(p.entry)}%" title="Giá vào"></span>
-      <span class="mk dot" style="left:${at(p.mark)}%" title="Giá hiện tại ${fmt(p.mark)}"></span>
-      <span class="lab r up">TP ${fmt(p.tp)} · còn ${pct(toTp).replace('+', '')}</span>
-    </div>`;
+      <span class="mk dot" style="left:${at(p.mark)}%" title="Giá hiện tại ${px(p.mark)}"></span>
+      <span class="lab r up">TP ${px(p.tp)} · còn ${pct(toTp).replace('+', '')}</span>
+    </div>
+    <details class="note" data-key="${esc(key)}" ${open ? 'open' : ''}>
+      <summary>📝 Ghi chú: vì sao vào lệnh, vì sao đặt SL / TP ở đó</summary>
+      <div class="note-body">${notesHtml(p.notes)}</div>
+    </details>
+  </div>`;
+}
 
-  noteBox.hidden = false;
-  if (key !== posKey) {
-    $('noteBody').innerHTML = notesHtml(p.notes);
-    if (!firstPoll)
-      toast(`Đã khớp lệnh ${isLong ? 'MUA / LONG' : 'BÁN / SHORT'}`,
-        `${p.qty.toFixed(4)} BTC @ ${fmt(p.entry)} · ${p.leverage}x<br>TP ${fmt(p.tp)} · SL ${fmt(p.sl)}`, isLong ? 'long' : 'short');
-  }
-  posKey = key;
+function renderPositions(st) {
+  const ps = st.positions || [];
+  $('posCount').textContent = ps.length;
+  $('posList').innerHTML = ps.length ? ps.map(positionCard).join('')
+    : '<span class="muted">Không có vị thế đang mở. Khi có tín hiệu ở bất kỳ coin nào, lệnh sẽ hiện ở đây kèm TP/SL và ghi chú.</span>';
+  document.querySelectorAll('#posList details').forEach(d => d.addEventListener('toggle', () => {
+    const k = d.dataset.key;
+    if (d.open) { openNotes.add(k); closedNotes.delete(k); } else { openNotes.delete(k); closedNotes.add(k); }
+  }));
+  notifyPositions(ps.filter(p => p.inSession));
+}
+
+// Thông báo khi tài khoản vừa khớp lệnh mới (ở bất kỳ coin nào)
+let seenPositions = null;
+function notifyPositions(ps) {
+  const keys = new Set(ps.map(p => p.coin + p.side + p.entryTime));
+  if (seenPositions) ps.filter(p => !seenPositions.has(p.coin + p.side + p.entryTime)).forEach(p =>
+    toast(`Đã khớp lệnh ${p.coin} ${p.side === 'LONG' ? 'MUA / LONG' : 'BÁN / SHORT'}`,
+      `${fmt(p.qty, 4)} ${esc(p.coin)} @ ${px(p.entry)} · ${p.leverage}x<br>TP ${px(p.tp)} · SL ${px(p.sl)}`, p.side === 'LONG' ? 'long' : 'short'));
+  seenPositions = keys;
 }
 
 // Thông báo khi một lệnh của phiên vừa đóng
@@ -416,7 +472,7 @@ function notifyTrades(trades) {
   const maxNo = closed.length ? Math.max(...closed.map(t => t.no)) : 0;
   if (lastClosedNo != null && maxNo > lastClosedNo) {
     const t = closed.find(x => x.no === maxNo);
-    toast(`Đã đóng lệnh #${t.no} ${t.side} — ${t.outcome}`, `@ ${fmt(t.exit)} · ${usd(t.pnl, 2)}`, t.pnl > 0 ? 'long' : 'short');
+    toast(`Đã đóng lệnh #${t.no} ${t.coin} ${t.side} — ${t.outcome}`, `@ ${px(t.exit)} · ${usd(t.pnl, 2)}`, t.pnl > 0 ? 'long' : 'short');
   }
   lastClosedNo = maxNo;
 }
@@ -429,12 +485,40 @@ function toast(title, body, kind) {
   setTimeout(() => el.remove(), 10000);
 }
 
-async function poll() {
+// ── Thanh chọn coin ──
+let lastOverview = [];
+function renderCoinbar(items) {
+  if (!items || !items.length) return;
+  if (!coin || !items.some(i => i.coin === coin)) coin = items[0].coin;
+  $('coinbar').innerHTML = items.map(i => `
+    <button class="coin ${i.coin === coin ? 'active' : ''}" data-coin="${esc(i.coin)}"
+      title="${esc(i.regime)}${i.position ? ' · đang ' + i.position.side : ''}">
+      <span class="c-name">${esc(i.coin)}${i.position ? `<span class="pdot ${i.position.side === 'LONG' ? 'long' : 'short'}"></span>` : ''}</span>
+      <span class="c-price num">${px(i.price)}</span>
+      <span class="c-chg num ${cls(i.change)}">${pct(i.change)}</span>
+      <span class="c-reg ${i.sideway ? 'warn' : 'accent'}">${i.sideway ? 'Sideway' : 'Xu hướng'} · ${i.best}/${i.total} ${i.bias}</span>
+    </button>`).join('');
+}
+async function pollOverview() {
   try {
-    const r = await fetch('/api/state', { cache: 'no-store' });
+    const r = await fetch('/api/overview', { cache: 'no-store' });
+    lastOverview = await r.json();
+    renderCoinbar(lastOverview);
+  } catch { /* app chưa chạy: poll() báo lỗi */ }
+  setTimeout(pollOverview, 3000);
+}
+
+let pollTimer = null, polling = false;
+async function poll(now = false) {
+  if (now) clearTimeout(pollTimer);
+  if (polling && !now) return;
+  polling = true;
+  try {
+    const r = await fetch('/api/state?coin=' + encodeURIComponent(coin), { cache: 'no-store' });
     const st = await r.json();
     if (st.candles && st.candles.length) {
-      lastState = st; render(st); firstPoll = false;
+      if (!coin) coin = st.coin;
+      if (st.coin === coin) { lastState = st; render(st); firstPoll = false; }
       const stale = Date.now() - st.updated > 15000;
       $('dot').className = 'live-dot' + (stale ? ' stale' : '');
       $('clock').textContent = stale ? 'Mất kết nối dữ liệu' : new Date().toLocaleTimeString('vi-VN');
@@ -450,9 +534,12 @@ async function poll() {
     $('dot').className = 'live-dot stale';
     $('clock').textContent = 'App không chạy';
   }
-  setTimeout(poll, 1000);
+  polling = false;
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(poll, 1000);
 }
 poll();
+pollOverview();
 </script>
 </body>
 </html>

@@ -25,6 +25,19 @@ public static class TradeNotes
         // ── 1. Vì sao vào lệnh ──
         var why = new List<string>();
         if (x is null) why.Add(open.Reason);
+        else if (MacdTrendStrategy.EffectiveMode(x, s) is EntryModes.MeanRev or EntryModes.Breakout)
+        {
+            // Breakout / MeanRev: liệt kê đúng các điều kiện của chế độ đó, kèm số liệu lúc vào lệnh
+            string mode = MacdTrendStrategy.EffectiveMode(x, s);
+            why.Add(mode == EntryModes.MeanRev
+                ? $"Chiến lược đánh trong vùng đi ngang: ADX {x.Adx:F0}, Choppiness {x.Chop:F0} cho thấy giá đang dao động " +
+                  "qua lại chứ không chạy một chiều, nên mua ở biên dưới / bán ở biên trên và chốt khi giá về giữa."
+                : $"Chiến lược phá vỡ theo xu hướng: ADX {x.Adx:F0}, Choppiness {x.Chop:F0} cho thấy thị trường đang chạy một chiều.");
+            foreach (var (name, ok) in new MacdTrendStrategy(s).Conditions(open.Side, x))
+                why.Add($"{(ok ? "✓" : "✗")} {name}");
+            why.Add($"Điểm vào: {MacdTrendStrategy.Trigger(open.Side, x, s) ?? open.Reason}.");
+            why.Add($"RSI lúc vào lệnh: {x.Rsi:F1}. Tham khảo: volume {x.VolumeRatio:0.0}× trung bình, +DI {x.PlusDi:F0} / −DI {x.MinusDi:F0}.");
+        }
         else if (s.EntryMode != EntryModes.Classic)
         {
             // Theo vai trò: có xu hướng → đánh chiều nào → vào lúc nào → còn dư địa không

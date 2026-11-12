@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -5,27 +6,37 @@ using System.Text.Json;
 namespace BtcSignalBot;
 
 /// <summary>
-/// Web dashboard nhỏ (HttpListener): chart nến real-time + điểm LONG/SHORT + TP/SL
-/// + trạng thái phiên chạy thử. Trang tự hỏi /api/state mỗi giây.
-///   GET /                   trang HTML
-///   GET /api/state          JSON trạng thái mới nhất
-///   GET /report.xlsx        tải báo cáo Excel của phiên đang chạy
-///   GET /reports            danh sách tất cả báo cáo Excel đã lưu (mỗi phiên một file)
-///   GET /health             "ok" — cho dịch vụ ping giữ app không bị ngủ (UptimeRobot...)
+/// Web dashboard nhỏ (HttpListener) cho nhiều coin: chart nến real-time + điểm LONG/SHORT + TP/SL,
+/// mọi vị thế đang mở, trạng thái tài khoản giả lập chung. Trang tự hỏi API mỗi giây.
+///   GET /                       trang HTML
+///   GET /api/overview           danh sách coin: giá, % thay đổi, trạng thái thị trường, vị thế (cho thanh chọn coin)
+///   GET /api/state?coin=BTC     trạng thái đầy đủ của một coin (chart, điều kiện, vị thế, phiên, lệnh)
+///   GET /api/status             thông báo đang tải / lỗi kết nối sàn
+///   GET /report.xlsx            tải báo cáo Excel của phiên đang chạy
+///   GET /reports                danh sách các báo cáo Excel đã lưu
+///   GET /health                 "ok" — cho dịch vụ ping giữ app không bị ngủ (UptimeRobot...)
+/// Dữ liệu một coin chỉ được tính khi có người xem (và lưu tạm 1.5 giây) để đỡ tốn CPU của server free.
 /// </summary>
 public sealed class WebDashboard : IDisposable
 {
     private const int MaxCandles = 400;
     private const string ReportsDir = "reports";
+    private static readonly TimeSpan CacheFor = TimeSpan.FromMilliseconds(1500);
 
     private readonly HttpListener _listener = new();
-    private volatile string _stateJson = "{}";
-    private volatile string? _reportPath;
     private volatile string _statusJson = """{"status":"Đang khởi động…","error":false}""";
-    private volatile bool _hasState;
+    private volatile bool _error;
+
+    // Gắn sau khi engine tải xong lịch sử
+    private volatile Dictionary<string, CoinBook>? _books;
+    private Engine? _engine;
+    private PaperSession? _session;
+    private StrategySettings? _settings;
+    private string _interval = "";
 
     // Cỡ lệnh dùng để quy đổi vị thế của chiến lược ra ký quỹ / PNL kiểu Binance khi lệnh không thuộc phiên thử
     private readonly double _stake, _leverage, _feePct;
+    private readonly ConcurrentDictionary<string, (DateTime At, string Json)> _cache = new();
 
     /// <param name="publicBinding">true: nghe trên mọi địa chỉ (chạy trên server/Docker); false: chỉ localhost.</param>
     public WebDashboard(int port, double stake, double leverage, double feePct, bool publicBinding = false)
@@ -37,6 +48,14 @@ public sealed class WebDashboard : IDisposable
 
     public int Port { get; }
     public string Url => $"http://localhost:{Port}/";
+
+    /// <summary>Bắt đầu phục vụ dữ liệu sau khi engine đã tải xong lịch sử các coin.</summary>
+    public void Attach(Engine engine, IReadOnlyList<CoinBook> books, PaperSession? session, StrategySettings settings, string interval)
+    {
+        (_engine, _session, _settings, _interval) = (engine, session, settings, interval);
+        _books = books.ToDictionary(b => b.Coin);
+        _error = false;
+    }
 
     public void Start(CancellationToken ct)
     {
@@ -58,13 +77,21 @@ public sealed class WebDashboard : IDisposable
         try
         {
             var path = ctx.Request.Url?.AbsolutePath ?? "/";
+            var books = _books;
+            bool ready = books is not null && !_error;
             if (path == "/api/state")
-                Write(ctx, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(_hasState ? _stateJson : _statusJson));
+            {
+                string coin = (ctx.Request.QueryString["coin"] ?? "").ToUpperInvariant();
+                var book = ready ? (books!.TryGetValue(coin, out var b) ? b : books!.Values.First()) : null;
+                Json(ctx, book is null ? _statusJson : Cached("state:" + book.Coin, () => State(book)) ?? _statusJson);
+            }
+            else if (path == "/api/overview")
+                Json(ctx, ready ? Cached("overview", Overview) ?? "[]" : "[]");
             else if (path == "/api/status")
-                Write(ctx, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(_statusJson));
+                Json(ctx, _statusJson);
             else if (path == "/health")
                 Write(ctx, "text/plain; charset=utf-8", "ok"u8.ToArray());
-            else if (path == "/report.xlsx" && _reportPath is { } rp && File.Exists(rp))
+            else if (path == "/report.xlsx" && _session?.ReportPath is { } rp && File.Exists(rp))
                 SendFile(ctx, rp);
             else if (path == "/reports")
                 Write(ctx, "text/html; charset=utf-8", Encoding.UTF8.GetBytes(ReportsPage()));
@@ -83,6 +110,17 @@ public sealed class WebDashboard : IDisposable
             try { ctx.Response.Abort(); } catch { /* client đã ngắt */ }
         }
     }
+
+    private string? Cached(string key, Func<string?> build)
+    {
+        if (_cache.TryGetValue(key, out var c) && DateTime.UtcNow - c.At < CacheFor) return c.Json;
+        var json = build();
+        if (json is not null) _cache[key] = (DateTime.UtcNow, json);
+        return json;
+    }
+
+    private static void Json(HttpListenerContext ctx, string json) =>
+        Write(ctx, "application/json; charset=utf-8", Encoding.UTF8.GetBytes(json));
 
     private static void SendFile(HttpListenerContext ctx, string path)
     {
@@ -115,7 +153,7 @@ public sealed class WebDashboard : IDisposable
             <style>body{margin:0;padding:20px 16px;background:#0b0e14;color:#e6e9ef;font:14px system-ui,sans-serif}
             a{color:#38bdf8}table{border-collapse:collapse;width:100%;max-width:720px}
             td,th{padding:8px 10px;border-bottom:1px solid #222a3a;text-align:left}th{color:#8b93a7}</style></head>
-            <body><p><a href="/">← Dashboard</a></p><h2>Báo cáo Excel các phiên</h2>
+            <body><p><a href="/">← Dashboard</a></p><h2>Báo cáo Excel</h2>
             <table><tr><th>File</th><th>Cập nhật</th><th>Dung lượng</th></tr>{{(rows.Length > 0 ? rows : "<tr><td colspan=3>Chưa có báo cáo.</td></tr>")}}</table>
             <p style="color:#8b93a7">Lưu ý: gói free không có ổ đĩa lâu dài, khởi động lại / deploy lại là mất các file này.</p>
             </body></html>
@@ -133,19 +171,54 @@ public sealed class WebDashboard : IDisposable
 
     /// <summary>
     /// Thông báo khi chưa có dữ liệu (đang tải / lỗi kết nối sàn). Có lỗi thì trang hiện lỗi thay vì đứng trắng;
-    /// khi dữ liệu chạy lại bình thường, Update() sẽ thay thế.
+    /// khi dữ liệu chạy lại bình thường (<see cref="ClearError"/>) thì trang hiện lại chart.
     /// </summary>
     public void SetStatus(string message, bool error = false)
     {
         _statusJson = JsonSerializer.Serialize(new { status = message, error, time = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() });
-        if (error) _hasState = false;
+        if (error) _error = true;
     }
 
-    /// <summary>Cập nhật trạng thái từ khung hình chart (gọi từ vòng lặp chính, ~2 lần/giây).</summary>
-    public void Update(ChartFrame f, PaperSession? session)
+    public void ClearError() => _error = false;
+
+    // ── Danh sách coin (thanh chọn coin) ──
+    private string Overview()
     {
-        _hasState = true;
-        _reportPath = session is not null && File.Exists(session.ReportPath) ? session.ReportPath : null;
+        var books = _books!;
+        var items = books.Values.Select(b =>
+        {
+            var (price, change) = b.Quote;
+            var x = b.LastClosed;
+            var strategy = b.Strategy;
+            var regime = x is null ? (false, "") : strategy.Regime(x);
+            int longOk = x is null ? 0 : strategy.LongConditions(x).Count(c => c.Ok);
+            int shortOk = x is null ? 0 : strategy.ShortConditions(x).Count(c => c.Ok);
+            int total = x is null ? 0 : strategy.LongConditions(x).Count;
+            var trade = _session?.Account.OpenFor(b.Coin);
+            return new
+            {
+                coin = b.Coin, symbol = b.Display, price, change,
+                sideway = regime.Item1, regime = regime.Item2,
+                best = Math.Max(longOk, shortOk), total, bias = longOk >= shortOk ? "LONG" : "SHORT",
+                position = trade is null ? null : new
+                {
+                    side = trade.Side == Side.Long ? "LONG" : "SHORT",
+                    pnl = _session!.Account.Unrealized(trade, price),
+                },
+                strategyPosition = strategy.Position is { } p ? (p == Side.Long ? "LONG" : "SHORT") : null,
+            };
+        });
+        return JsonSerializer.Serialize(items, JsonOpts);
+    }
+
+    // ── Trạng thái đầy đủ một coin ──
+    private string? State(CoinBook book)
+    {
+        var f = book.Frame(_engine!.Market, _interval, _engine.Note(), CacheFor);
+        if (f is null) return null;
+        var session = _session;
+        var acc = session?.Account;
+        var settings = _settings!;
 
         int start = Math.Max(0, f.Candles.Count - MaxCandles);
         long Sec(DateTimeOffset t) => t.ToUnixTimeSeconds();
@@ -158,7 +231,7 @@ public sealed class WebDashboard : IDisposable
             var c = f.Candles[i];
             var s = f.Series.At(i);
             candles.Add(new { time = Sec(c.OpenTime), open = c.Open, high = c.High, low = c.Low, close = c.Close });
-            // dải trạng thái dưới chart: xám = sideway (bỏ qua), xanh/đỏ nhạt = có xu hướng tăng/giảm
+            // dải trạng thái dưới chart: xám = sideway, xanh/đỏ nhạt = có xu hướng tăng/giảm
             bool side = i < f.Sideway.Count && f.Sideway[i];
             regime.Add(new
             {
@@ -210,38 +283,46 @@ public sealed class WebDashboard : IDisposable
         var open = trades.Count > 0 && trades[^1].Exit is null ? trades[^1] : null;
         var preview = f.Previews.FirstOrDefault();
         var snap = f.Series.At(f.Series.Count - 1);
-        var acc = session?.Account;
         var now = DateTimeOffset.UtcNow;
+        double PriceOf(string coin) => coin == book.Coin ? last.Close : session?.PriceOf(coin) ?? double.NaN;
 
-        // Vị thế kiểu Binance: ưu tiên lệnh của phiên thử, không có thì quy đổi lệnh của chiến lược theo cỡ lệnh mặc định
-        object? binance = null;
-        if (acc?.Open is { } ao)
-            binance = Position(ao.EntrySignal, ao.EntryTime, ao.Margin, acc.Leverage, acc.FeePct, last.Close, inSession: true);
-        else if (open is not null)
-            binance = Position(open.Entry.Signal, open.Entry.Time, _stake, _leverage, _feePct, last.Close, inSession: false);
+        // Vị thế kiểu Binance: mọi lệnh đang mở của tài khoản (mọi coin) + lệnh của chiến lược coin này nếu nằm ngoài phiên
+        var positions = new List<object>();
+        foreach (var t in acc?.OpenTrades ?? [])
+            positions.Add(Position(t.Coin, t.EntrySignal, t.EntryTime, t.Margin, t.Leverage, acc!.FeePct, PriceOf(t.Coin), true,
+                t.Notes(settings, acc.FeePct)));
+        if (open is not null && acc?.OpenFor(book.Coin) is null)
+        {
+            double lev = Math.Min(_leverage, book.MaxLeverage);
+            positions.Add(Position(book.Coin, open.Entry.Signal, open.Entry.Time, _stake, lev, _feePct, last.Close, false,
+                TradeNotes.Explain(open.Entry.Signal, settings, _stake, lev, _feePct)));
+        }
 
-        object Position(Signal e, DateTimeOffset time, double margin, double lev, double fee, double mark, bool inSession)
+        object Position(string coin, Signal e, DateTimeOffset time, double margin, double lev, double fee, double mark, bool inSession,
+            List<NoteSection> notes)
         {
             double qty = margin * lev / e.Price;
             int dir = e.Side == Side.Long ? 1 : -1;
             // PNL chưa chốt kiểu Binance: chưa trừ phí; ước tính thêm phí 2 chiều để biết lãi ròng nếu đóng ngay
-            double pnl = Math.Max(dir * qty * (mark - e.Price), -margin);
-            double fees = qty * (e.Price + mark) * fee;
+            double pnl = double.IsNaN(mark) ? 0 : Math.Max(dir * qty * (mark - e.Price), -margin);
+            double fees = qty * (e.Price + (double.IsNaN(mark) ? e.Price : mark)) * fee;
             return new
             {
+                coin, symbol = coin + "USDT.P",
                 side = e.Side == Side.Long ? "LONG" : "SHORT", inSession, entryTime = time.ToUnixTimeMilliseconds(),
                 leverage = lev, qty, notional = qty * mark, margin, entry = e.Price, mark,
                 liq = PaperAccount.LiquidationPrice(e.Side, e.Price, lev),
                 tp = e.TakeProfit, sl = e.StopLoss, pnl, roe = pnl / margin, fees, net = pnl - fees,
                 tpUsd = qty * Math.Abs(e.TakeProfit - e.Price), slUsd = qty * Math.Abs(e.Price - e.StopLoss),
                 rr = Math.Abs(e.TakeProfit - e.Price) / Math.Abs(e.Price - e.StopLoss),
-                notes = TradeNotes.Explain(e, f.Settings, margin, lev, fee),
+                notes,
             };
         }
 
+        var allTrades = acc?.Snapshot() ?? [];
         var state = new
         {
-            symbol = f.Symbol, market = f.Market, interval = f.Interval,
+            coin = book.Coin, symbol = f.Symbol, market = f.Market, interval = f.Interval,
             price = last.Close, change = last.Close / last.Open - 1,
             updated = now.ToUnixTimeMilliseconds(),
             indicators = new
@@ -252,8 +333,8 @@ public sealed class WebDashboard : IDisposable
             },
             settings = new
             {
-                name = f.Settings.Name, fast = f.Settings.FastEma, slow = f.Settings.SlowEma,
-                adxMin = f.Settings.AdxMin, chopMax = f.Settings.ChopMax,
+                name = settings.Name, mode = settings.EntryMode, fast = settings.FastEma, slow = settings.SlowEma,
+                adxMin = settings.AdxMin, chopMax = settings.ChopMax,
             },
             regime = new { sideway = f.Sideway.Count > 0 && f.Sideway[^1], label = f.RegimeLabel },
             candles, emaFast, emaSlow, regimeBars = regime,
@@ -264,7 +345,7 @@ public sealed class WebDashboard : IDisposable
                 entry = open.EntryPrice, tp = open.TakeProfit, sl = open.StopLoss,
                 entryTime = Sec(open.Entry.Time), pnl = open.ReturnAt(last.Close), rr = open.RiskReward,
             },
-            binance,
+            positions,
             preview = preview is null ? null : new
             {
                 type = preview.Type == SignalType.Open ? "open" : "close",
@@ -282,29 +363,25 @@ public sealed class WebDashboard : IDisposable
                 end = acc.Continuous ? (long?)null : acc.End.ToUnixTimeMilliseconds(),
                 remaining = acc.Continuous ? 0 : Math.Max(0, (int)(acc.End - now).TotalSeconds),
                 uptime = PaperSession.Uptime(now - acc.Start),
-                totalTrades = acc.Trades.Count,
+                totalTrades = allTrades.Count,
                 capital = acc.InitialCapital, stake = acc.MarginPerTrade, leverage = acc.Leverage, fee = acc.FeePct,
-                equity = acc.Equity(last.Close), balance = acc.Balance, pnl = acc.TotalPnl,
-                wins = acc.Wins, losses = acc.Losses,
-                hasReport = _reportPath is not null,
-                open = acc.Open is { } o ? new
-                {
-                    side = o.Side == Side.Long ? "LONG" : "SHORT", entry = o.EntryPrice,
-                    liq = o.LiquidationPrice, unrealized = acc.Equity(last.Close) - acc.Balance,
-                } : null,
+                equity = acc.Equity(PriceOf), balance = acc.Balance, pnl = acc.TotalPnl,
+                wins = acc.Wins, losses = acc.Losses, openCount = acc.OpenTrades.Count,
+                hasReport = session is not null && File.Exists(session.ReportPath),
                 // chạy liên tục lâu thì danh sách dài: web chỉ hiện 200 lệnh gần nhất, Excel giữ đủ tất cả
-                trades = acc.Trades.AsEnumerable().Reverse().Take(200).Select(t => new
+                trades = allTrades.AsEnumerable().Reverse().Take(200).Select(t => new
                 {
-                    no = t.No, side = t.Side == Side.Long ? "LONG" : "SHORT",
+                    no = t.No, coin = t.Coin, side = t.Side == Side.Long ? "LONG" : "SHORT",
                     entryTime = t.EntryTime.ToUnixTimeMilliseconds(), entry = t.EntryPrice, tp = t.TakeProfit, sl = t.StopLoss,
-                    liq = t.LiquidationPrice, rr = Math.Abs(t.TakeProfit - t.EntryPrice) / Math.Abs(t.EntryPrice - t.StopLoss),
+                    liq = t.LiquidationPrice, leverage = t.Leverage,
+                    rr = Math.Abs(t.TakeProfit - t.EntryPrice) / Math.Abs(t.EntryPrice - t.StopLoss),
                     exitTime = t.ExitTime?.ToUnixTimeMilliseconds(), exit = t.ExitPrice,
                     outcome = t.Outcome ?? "ĐANG MỞ", pnl = t.IsOpen ? (double?)null : t.Pnl, fees = t.Fees,
-                    notes = t.Notes(f.Settings, acc.Leverage, acc.FeePct),
+                    notes = t.Notes(settings, acc.FeePct),
                 }),
             },
         };
-        _stateJson = JsonSerializer.Serialize(state, JsonOpts);
+        return JsonSerializer.Serialize(state, JsonOpts);
     }
 
     private static readonly JsonSerializerOptions JsonOpts = new()
