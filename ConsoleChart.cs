@@ -262,7 +262,10 @@ public static class ConsoleChart
                       $"   │   R:R 1:{open.RiskReward:0.0#}   │   Lãi/lỗ {pnl:+0.00%;-0.00%} ",
                 pnl >= 0 ? LongBanner : ShortBanner);
             ProgressBar(3, open, last.Close);
-            cv.Text(4, 1, "Lệnh chạy cho tới khi chạm TP hoặc SL.", Dim);
+            cv.Text(4, 1, f.Settings.EntryMode == EntryModes.Trend
+                ? "Lệnh chạy cho tới khi xu hướng đảo chiều, hoặc chạm TP/SL."
+                : f.Settings.EntryMode == EntryModes.Momentum
+                ? $"Lệnh giữ {f.Settings.HoldHours:0} giờ kể từ cú bứt gần nhất, hoặc tới khi chạm TP/SL." : "Lệnh chạy cho tới khi chạm TP hoặc SL.", Dim);
         }
         else if (previewOpen is not null)
         {

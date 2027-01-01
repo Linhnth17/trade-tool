@@ -1,8 +1,12 @@
 # Chạy bot 24/7 miễn phí trên Render
 
 Bot chạy dạng Docker, dashboard có địa chỉ web công khai. Theo dõi 10 coin OKX Futures (BTC, ETH, SOL, XRP, DOGE,
-BNB, ADA, AVAX, LINK, SUI) trên nến 1h với chiến lược Breakout, một tài khoản giả lập chung. Giao dịch giả lập chạy
-liên tục không nghỉ (`--continuous`), mọi lệnh mọi coin ghi vào **một** file Excel `reports/OKX_10coin_1h_all.xlsx`.
+BNB, ADA, AVAX, LINK, SUI) trên nến 1h với chiến lược Momentum, một tài khoản giả lập chung. Giao dịch giả lập chạy
+liên tục không nghỉ (`--continuous`), mọi lệnh mọi coin ghi vào **một** file Excel `reports/OKX_10coin_1h_momentum_all.xlsx`.
+
+Momentum vào lệnh khi giá bứt mạnh trong 12 giờ cùng chiều xu hướng lớn và giữ khoảng 24 giờ. Nó thắng khoảng 45% số lệnh,
+nên vẫn có ngày và tháng âm. Hãy đánh giá theo quý, không theo ngày. Muốn giữ lệnh dài hơn, ít lệnh hơn: dùng nến `4h`
+với `--leverage 5` (chiến lược Trend).
 
 ## 1. Đưa code lên GitHub
 
@@ -41,8 +45,19 @@ Gói free có 750 giờ/tháng, đủ cho 1 app chạy liên tục cả tháng (
 Sửa dòng `CMD` cuối `Dockerfile` rồi push lại (Render tự deploy lại), ví dụ:
 
 ```
-CMD ["1h", "--continuous", "--capital", "1000", "--stake", "10", "--leverage", "100", "--headless", "--set", "EntryMode=Breakout"]
+CMD ["1h", "--continuous", "--capital", "1000", "--stake", "1%", "--leverage", "20", "--max-drawdown", "25%", "--headless"]
 ```
+
+### Quy tắc nên theo
+
+1. **Rủi ro chỉnh bằng `--stake`, không phải đòn bẩy.** Giữ 1% vốn mỗi lệnh; chỉ cân nhắc 2% khi chạy giả lập đủ lâu mà kết quả
+   vẫn gần với backtest. Không vượt 3%.
+2. **Chạy giả lập ít nhất 3 tháng và khoảng 100 lệnh** trước khi nghĩ tới tiền thật. Vài tuần lãi hay lỗ chưa nói lên điều gì.
+3. **Đừng tắt `--max-drawdown`.** Backtest sụt nhiều nhất khoảng 17%; sụt tới 25% nghĩa là thị trường đã khác, cần xem lại.
+   Ngưỡng này dành cho mức 1%. Ở mức 2% backtest sụt khoảng 26-30%, nên phải đặt ngưỡng khoảng 40%, nếu không bot sẽ dừng
+   trong một đợt sụt bình thường. Bot chỉ dừng mở lệnh mới, lệnh đang mở vẫn chạy tới khi thoát. Muốn chạy tiếp: nâng ngưỡng, hoặc đổi tên file Excel cũ.
+4. **Đừng đổi tham số sau vài lệnh thua.** Chuỗi 5-10 lệnh thua liên tiếp là bình thường khi tỷ lệ thắng khoảng 45%.
+5. **Không dùng nến 5m/15m:** phí lớn hơn lãi mỗi lệnh.
 
 Chọn coin khác: thêm `"--coins", "BTC,ETH,SOL"`. So sánh chiến lược trước khi đổi: chạy `dotnet run -- --research`
 trên máy (10 coin × 15m/30m/1h × các chiến lược, có tính phí).
@@ -65,4 +80,4 @@ Hoặc trên Render: service → **Settings → Docker Command**.
 
 ## Xem log
 
-Render → service → **Logs**: mỗi nến 5m đóng in một dòng (giá, trạng thái thị trường, tài sản phiên), mỗi lần vào/ra lệnh in thêm một dòng.
+Render → service → **Logs**: mỗi nến đóng in một dòng (giá, trạng thái thị trường, tài sản phiên), mỗi lần vào/ra lệnh in thêm một dòng.

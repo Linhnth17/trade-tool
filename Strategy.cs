@@ -64,6 +64,33 @@ public sealed class StrategySettings
     /// </summary>
     public bool EarlyExit { get; init; } = false;
 
+    // ── Trend: bám xu hướng nhiều tuần, đánh 2 chiều ──
+    /// <summary>Các khung động lượng (ngày), điểm xu hướng = trung bình của cả 4 để không phụ thuộc một tham số.</summary>
+    public static readonly double[] TrendDays = [14, 30, 60, 90];
+    public const double TrendVolDays = 30;              // cửa sổ đo biến động (EWMA)
+    public double TrendEntry { get; init; } = 0.5;      // vào lệnh khi |điểm| ≥ mức này (điểm từ −1 đến +1)
+    public double TrendExit { get; init; } = 0;         // thoát khi điểm tụt về mức này (0 = xu hướng đảo dấu)
+    public double TrendSlAtr { get; init; } = 8;        // SL rộng: chỉ để chặn cú sập, không để nhiễu quét
+    public double TrendTpR { get; init; } = 6;          // TP rất xa: thoát chủ yếu bằng điểm xu hướng
+    /// <summary>Coin biến động hơn mức này/năm thì tiền vào lệnh giảm tương ứng, để mỗi coin góp rủi ro ngang nhau.</summary>
+    public double TrendVolTarget { get; init; } = 0.5;
+
+    public static StrategySettings Trend(double feePct) => new() { Name = "Trend", FeePct = feePct, EntryMode = EntryModes.Trend };
+
+    // ── Momentum: đánh ngắn hạn theo cú bứt mạnh cùng chiều xu hướng lớn ──
+    public const double BurstHours = 12;                // đo cú bứt trong 12 giờ gần nhất
+    public const double BurstVolDays = 7;
+    public double BurstMin { get; init; } = 2;          // cú bứt phải ≥ 2 lần độ lệch chuẩn của 12 giờ
+    public double MomentumTrendMin { get; init; } = 0.3; // điểm xu hướng tối thiểu cùng chiều
+    public double HoldHours { get; init; } = 24;        // giữ 24 giờ kể từ cú bứt gần nhất rồi thoát
+    public double MomentumSlAtr { get; init; } = 5;
+    public double MomentumTpR { get; init; } = 6;
+
+    public static StrategySettings Momentum(double feePct) => new() { Name = "Momentum", FeePct = feePct, EntryMode = EntryModes.Momentum };
+
+    /// <summary>Các chế độ dùng điểm xu hướng 14/30/60/90 ngày (cần ít nhất 90 ngày nến, chỉnh tiền theo biến động).</summary>
+    public bool UsesTrendScore => EntryMode is EntryModes.Trend or EntryModes.Momentum;
+
     /// <summary>Lướt sóng ngắn trên nến nhỏ (1m-5m): chỉ báo nhanh hơn, TP/SL sát hơn.</summary>
     public static StrategySettings Scalp(double feePct) => new()
     {
@@ -103,7 +130,13 @@ public static class EntryModes
     /// <summary>Có xu hướng → Breakout; sideway → MeanRev.</summary>
     public const string HybridBreakout = "HybridBreakout";
 
-    public static readonly string[] All = [Classic, Combo, Breakout, MeanRev, Hybrid, HybridBreakout];
+    /// <summary>Bám xu hướng nhiều tuần theo điểm động lượng 14/30/60/90 ngày, thoát khi xu hướng đảo dấu.</summary>
+    public const string Trend = "Trend";
+
+    /// <summary>Ngắn hạn: giá bứt mạnh trong 12 giờ cùng chiều xu hướng lớn → vào theo, giữ khoảng 24 giờ.</summary>
+    public const string Momentum = "Momentum";
+
+    public static readonly string[] All = [Classic, Combo, Breakout, MeanRev, Hybrid, HybridBreakout, Trend, Momentum];
 }
 
 public enum Side { Long, Short }
@@ -137,7 +170,8 @@ public sealed record Signal(
     double StopLoss = double.NaN,
     string? Hit = null,
     IndicatorSnapshot? Context = null,   // chỉ báo tại nến ra tín hiệu (để giải thích lý do vào lệnh)
-    TradePlan? Plan = null)
+    TradePlan? Plan = null,
+    double SizeFactor = 1)               // nhân với tiền mỗi lệnh (Trend: coin biến động mạnh thì vào ít hơn)
 {
     public static readonly Signal None = new(SignalType.None, Side.Long, "");
 
@@ -180,6 +214,10 @@ public sealed class MacdTrendStrategy(StrategySettings s)
     /// <summary>Thị trường đang đi ngang (không nên vào lệnh) hay có xu hướng.</summary>
     public (bool Sideway, string Label) Regime(IndicatorSnapshot x)
     {
+        if (s.UsesTrendScore)
+            return double.IsNaN(x.TrendScore) ? (false, "Chưa đủ 90 ngày dữ liệu để tính xu hướng")
+                : IsSideway(x, s) ? (true, $"CHƯA RÕ XU HƯỚNG (điểm {x.TrendScore:+0.00;-0.00}): không mở lệnh mới")
+                : (false, $"XU HƯỚNG {(x.TrendScore > 0 ? "TĂNG" : "GIẢM")} (điểm {x.TrendScore:+0.00;-0.00})");
         if (double.IsNaN(x.Adx) || double.IsNaN(x.Chop)) return (false, "Đang tính chỉ báo…");
         bool sideway = IsSideway(x, s);
         if (sideway)
@@ -198,6 +236,7 @@ public sealed class MacdTrendStrategy(StrategySettings s)
     /// </summary>
     public TradePlan Plan(Side side, IndicatorSnapshot x)
     {
+        if (s.UsesTrendScore) return TrendPlan(side, x);
         if (EffectiveMode(x, s) == EntryModes.MeanRev) return MeanRevPlan(side, x);
 
         int dir = side == Side.Long ? 1 : -1;
@@ -273,8 +312,23 @@ public sealed class MacdTrendStrategy(StrategySettings s)
         return new TradePlan(side, x.Close, sl, tp, rr, rr, slBasis, tpBasis, null);
     }
 
-    /// <summary>Sideway theo bộ lọc ADX/CHOP (dùng chung cho chiến lược, ghi chú và giao diện).</summary>
-    public static bool IsSideway(IndicatorSnapshot x, StrategySettings s) => x.Adx < s.AdxMin || x.Chop > s.ChopMax;
+    private TradePlan TrendPlan(Side side, IndicatorSnapshot x)
+    {
+        int dir = side == Side.Long ? 1 : -1;
+        bool burst = s.EntryMode == EntryModes.Momentum;
+        double slAtr = burst ? s.MomentumSlAtr : s.TrendSlAtr, tpR = burst ? s.MomentumTpR : s.TrendTpR;
+        double risk = Math.Min(slAtr * x.Atr, 0.5 * x.Close);
+        double tp = Math.Max(x.Close + dir * risk * tpR, 0.05 * x.Close); // Short: giá không thể xuống dưới 0
+        string exit = burst ? $"hết {s.HoldHours:0} giờ kể từ cú bứt gần nhất" : "xu hướng đảo chiều";
+        return new TradePlan(side, x.Close, x.Close - dir * risk, tp, Math.Abs(tp - x.Close) / risk, tpR,
+            $"cách giá vào {slAtr:0.#} × ATR: đặt rộng để không bị nhiễu quét; bình thường lệnh thoát khi {exit}",
+            $"mục tiêu xa {tpR:0.#} lần rủi ro để lệnh thắng được chạy; phần lớn lệnh thoát trước đó khi {exit}",
+            null);
+    }
+
+    /// <summary>Không nên mở lệnh: ADX/CHOP báo đi ngang, hoặc với Trend là điểm xu hướng còn yếu.</summary>
+    public static bool IsSideway(IndicatorSnapshot x, StrategySettings s) =>
+        s.UsesTrendScore ? Math.Abs(x.TrendScore) < (s.EntryMode == EntryModes.Trend ? s.TrendEntry : s.MomentumTrendMin) : x.Adx < s.AdxMin || x.Chop > s.ChopMax;
 
     /// <summary>
     /// Chế độ thực sự dùng ở nến này: Hybrid = Combo khi có xu hướng / MeanRev khi sideway;
@@ -303,6 +357,16 @@ public sealed class MacdTrendStrategy(StrategySettings s)
     {
         bool isLong = side == Side.Long;
         string mode = EffectiveMode(x, s);
+        if (mode == EntryModes.Trend)
+            return (isLong ? x.TrendScore >= s.TrendEntry : x.TrendScore <= -s.TrendEntry)
+                ? $"Điểm xu hướng {x.TrendScore:+0.00;-0.00} (trung bình động lượng 14/30/60/90 ngày, thang −1 đến +1)"
+                : null;
+        if (mode == EntryModes.Momentum)
+            return (isLong ? x.Burst >= s.BurstMin && x.TrendScore >= s.MomentumTrendMin
+                           : x.Burst <= -s.BurstMin && x.TrendScore <= -s.MomentumTrendMin)
+                ? $"Giá bứt {(isLong ? "lên" : "xuống")} {Math.Abs(x.Burst):0.0} lần biến động thường trong {StrategySettings.BurstHours:0} giờ, " +
+                  $"cùng chiều xu hướng lớn (điểm {x.TrendScore:+0.00;-0.00})"
+                : null;
         if (mode == EntryModes.Breakout)
         {
             double level = isLong ? x.DonHigh : x.DonLow;
@@ -348,6 +412,18 @@ public sealed class MacdTrendStrategy(StrategySettings s)
     /// <summary>Danh sách điều kiện của chế độ đang dùng ở nến này (công khai để ghi chú lệnh dùng lại).</summary>
     public List<(string Name, bool Ok)> Conditions(Side side, IndicatorSnapshot x) => EffectiveMode(x, s) switch
     {
+        EntryModes.Trend =>
+        [
+            ("Đủ 90 ngày dữ liệu", !double.IsNaN(x.TrendScore)),
+            ($"Điểm xu hướng {(side == Side.Long ? $"≥ +{s.TrendEntry:0.0#}" : $"≤ −{s.TrendEntry:0.0#}")}", Trigger(side, x, s) is not null),
+        ],
+        EntryModes.Momentum =>
+        [
+            ($"Xu hướng lớn {(side == Side.Long ? $"tăng (điểm ≥ +{s.MomentumTrendMin:0.0#})" : $"giảm (điểm ≤ −{s.MomentumTrendMin:0.0#})")}",
+                side == Side.Long ? x.TrendScore >= s.MomentumTrendMin : x.TrendScore <= -s.MomentumTrendMin),
+            ($"Bứt {(side == Side.Long ? "lên" : "xuống")} ≥ {s.BurstMin:0.#}× biến động {StrategySettings.BurstHours:0} giờ",
+                side == Side.Long ? x.Burst >= s.BurstMin : x.Burst <= -s.BurstMin),
+        ],
         EntryModes.Classic => ClassicConditions(side, x),
         EntryModes.MeanRev => MeanRevConditions(side, x),
         EntryModes.Breakout => BreakoutConditions(side, x),
@@ -453,6 +529,7 @@ public sealed class MacdTrendStrategy(StrategySettings s)
 
     /// <summary>Số nến đã đóng kể từ lần đóng lệnh gần nhất (để nghỉ CooldownBars nến).</summary>
     private int _barsSinceExit = int.MaxValue / 2;
+    private DateTimeOffset _lastTrigger;   // Momentum: cú bứt cùng chiều gần nhất; có cú mới thì giữ tiếp
 
     private List<Signal> Step(IndicatorSnapshot x, bool commit)
     {
@@ -460,12 +537,14 @@ public sealed class MacdTrendStrategy(StrategySettings s)
         if (!x.IsReady) return signals;
         int barsSinceExit = _barsSinceExit + 1; // nến đang xét
         if (commit) _barsSinceExit = barsSinceExit;
+        if (commit && Position is { } held && s.EntryMode == EntryModes.Momentum && Trigger(held, x, s) is not null) _lastTrigger = x.Time;
 
-        bool flat = Position is null;
+        bool flat = Position is null, timedOut = false;
         if (Position is { } side && CheckExit(x, side) is { } exit)
         {
             signals.Add(exit);
             flat = true;
+            timedOut = !exit.HitTarget;
             if (commit) Position = null;
             barsSinceExit = 0;
             if (commit) _barsSinceExit = 0;
@@ -473,6 +552,7 @@ public sealed class MacdTrendStrategy(StrategySettings s)
         if (!flat) return signals;
         // Vừa đóng lệnh: nghỉ vài nến, tránh vào lại liên tục trong cùng một nhịp giá
         // (Classic giữ nguyên hành vi cũ để so sánh công bằng)
+        if (s.EntryMode == EntryModes.Momentum && timedOut) barsSinceExit = int.MaxValue; // bứt ngược chiều: đảo lệnh ngay
         if (s.EntryMode != EntryModes.Classic && barsSinceExit <= s.CooldownBars) return signals;
 
         Side? open =
@@ -486,16 +566,19 @@ public sealed class MacdTrendStrategy(StrategySettings s)
         {
             Position = o;
             EntryPrice = x.Close;
-            EntryTime = x.Time;
+            EntryTime = _lastTrigger = x.Time;
             StopLoss = plan.StopLoss;
             TakeProfit = plan.TakeProfit;
         }
         string trigger = s.EntryMode == EntryModes.Classic
             ? (o == Side.Long ? "MACD cắt lên" : "MACD cắt xuống")
             : Trigger(o, x, s) ?? "";
-        string reason = $"{trigger}; xu hướng {(o == Side.Long ? "tăng" : "giảm")} (ADX {x.Adx:F0}), " +
+        bool trend = s.UsesTrendScore;
+        string reason = trend ? trigger :
+                        $"{trigger}; xu hướng {(o == Side.Long ? "tăng" : "giảm")} (ADX {x.Adx:F0}), " +
                         $"RSI {x.Rsi:F1}, R:R 1:{plan.RiskReward:0.0#}";
-        signals.Add(new Signal(SignalType.Open, o, reason, x.Close, plan.TakeProfit, plan.StopLoss, Context: x, Plan: plan));
+        signals.Add(new Signal(SignalType.Open, o, reason, x.Close, plan.TakeProfit, plan.StopLoss, Context: x, Plan: plan,
+            SizeFactor: trend ? Math.Clamp(s.TrendVolTarget / x.AnnualVol, 0.2, 1) : 1));
         return signals;
     }
 
@@ -515,6 +598,16 @@ public sealed class MacdTrendStrategy(StrategySettings s)
     private Signal? CheckExit(IndicatorSnapshot x, Side side)
     {
         if (TargetHit(side, x.High, x.Low) is { } hit) return hit;
+        if (s.EntryMode == EntryModes.Trend)
+            return (side == Side.Long ? x.TrendScore <= s.TrendExit : x.TrendScore >= -s.TrendExit)
+                ? new Signal(SignalType.Close, side, $"Hết xu hướng: điểm còn {x.TrendScore:+0.00;-0.00}", x.Close)
+                : null;
+        if (s.EntryMode == EntryModes.Momentum)
+            return Trigger(side == Side.Long ? Side.Short : Side.Long, x, s) is not null
+                ? new Signal(SignalType.Close, side, "Giá bứt mạnh ngược chiều", x.Close)
+                : x.Time - _lastTrigger >= TimeSpan.FromHours(s.HoldHours) && Trigger(side, x, s) is null
+                    ? new Signal(SignalType.Close, side, $"Hết {s.HoldHours:0} giờ giữ lệnh, không có cú bứt mới", x.Close)
+                    : null;
         if (!s.EarlyExit) return null;
 
         (string Reason, double Price)? early = side == Side.Long

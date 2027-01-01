@@ -160,6 +160,51 @@ public static class Indicators
         return r;
     }
 
+    /// <summary>
+    /// Điểm xu hướng: với mỗi khung N ngày lấy lợi suất N ngày chia cho biến động kỳ vọng của N ngày (chặn ±1), rồi lấy trung bình.
+    /// Trả kèm biến động quy năm (EWMA). Các cửa sổ tính theo ngày nên dùng được với mọi khung nến.
+    /// </summary>
+    public static (double[] Score, double[] AnnualVol) TrendScore(IReadOnlyList<Candle> c, double[] days, double volDays)
+    {
+        int n = c.Count;
+        var score = NaNArray(n);
+        var vol = NaNArray(n);
+        if (n < 3) return (score, vol);
+        double perDay = 1 / (c[1].OpenTime - c[0].OpenTime).TotalDays;
+        var bars = days.Select(d => Math.Max(1, (int)Math.Round(d * perDay))).ToArray();
+        double k = 2 / (volDays * perDay + 1), variance = 0;
+        int warm = bars.Max();
+        for (int i = 1; i < n; i++)
+        {
+            double r = Math.Log(c[i].Close / c[i - 1].Close);
+            variance = i == 1 ? r * r : variance + (r * r - variance) * k;
+            vol[i] = Math.Sqrt(variance * perDay * 365);
+            if (i < warm || variance <= 0) continue;
+            double sum = 0;
+            foreach (int b in bars) sum += Math.Clamp(Math.Log(c[i].Close / c[i - b].Close) / Math.Sqrt(variance * b), -1, 1);
+            score[i] = sum / bars.Length;
+        }
+        return (score, vol);
+    }
+
+    /// <summary>Lợi suất <paramref name="hours"/> giờ gần nhất chia cho độ lệch chuẩn kỳ vọng của khoảng đó (EWMA).</summary>
+    public static double[] Burst(IReadOnlyList<Candle> c, double hours, double volDays)
+    {
+        int n = c.Count;
+        var r = NaNArray(n);
+        if (n < 3) return r;
+        double perHour = 1 / (c[1].OpenTime - c[0].OpenTime).TotalHours;
+        int b = Math.Max(1, (int)Math.Round(hours * perHour)), warm = Math.Max(b, (int)(volDays * 24 * perHour));
+        double k = 2 / (volDays * 24 * perHour + 1), variance = 0;
+        for (int i = 1; i < n; i++)
+        {
+            double x = Math.Log(c[i].Close / c[i - 1].Close);
+            variance = i == 1 ? x * x : variance + (x * x - variance) * k;
+            if (i >= warm && variance > 0) r[i] = Math.Log(c[i].Close / c[i - b].Close) / Math.Sqrt(variance * b);
+        }
+        return r;
+    }
+
     /// <summary>Bollinger Bands: SMA ± k độ lệch chuẩn.</summary>
     public static (double[] Upper, double[] Lower) Bollinger(IReadOnlyList<double> v, int period = 20, double k = 2)
     {
@@ -240,7 +285,11 @@ public sealed record IndicatorSnapshot(
     // ── Cho Breakout / MeanRev ──
     double BbMid,             // đường giữa Bollinger (SMA) — mục tiêu chốt lời của MeanRev
     double DonHigh,           // đỉnh cao nhất BreakoutLookback nến TRƯỚC đó (kênh Donchian)
-    double DonLow)            // đáy thấp nhất BreakoutLookback nến trước đó
+    double DonLow,            // đáy thấp nhất BreakoutLookback nến trước đó
+    // ── Cho Trend ──
+    double TrendScore,        // −1 (giảm mạnh) … +1 (tăng mạnh); NaN khi chưa đủ 90 ngày
+    double AnnualVol,         // biến động quy năm
+    double Burst)             // lợi suất 12 giờ gần nhất, tính theo số lần độ lệch chuẩn
 {
     public const int Never = 9999;
 
@@ -256,7 +305,7 @@ public sealed class IndicatorSeries
     private readonly double[] _emaFast, _emaSlow, _macd, _signal, _hist, _rsi, _atr, _adx, _pdi, _mdi, _chop,
         _bbUp, _bbLo, _volRatio, _swingLow, _swingHigh, _rangeHigh, _rangeLow;
     private readonly int[] _sinceCrossUp, _sinceCrossDown, _sinceTouchLong, _sinceTouchShort;
-    private readonly double[] _bbMid, _donHigh, _donLow;
+    private readonly double[] _bbMid, _donHigh, _donLow, _trend, _vol, _burst;
 
     public IndicatorSeries(IReadOnlyList<Candle> candles, StrategySettings s)
     {
@@ -282,6 +331,9 @@ public sealed class IndicatorSeries
         _bbMid = Indicators.Sma(close, s.BbPeriod);
         _donHigh = Indicators.RollingMax(high, s.BreakoutLookback, skip: 1);
         _donLow = Indicators.RollingMin(low, s.BreakoutLookback, skip: 1);
+
+        (_trend, _vol) = Indicators.TrendScore(candles, StrategySettings.TrendDays, StrategySettings.TrendVolDays);
+        _burst = Indicators.Burst(candles, StrategySettings.BurstHours, StrategySettings.BurstVolDays);
 
         // Đếm số nến kể từ sự kiện gần nhất (để điểm vào không bắt buộc rơi đúng một nến)
         int n = candles.Count;
@@ -326,5 +378,5 @@ public sealed class IndicatorSeries
         i > 0 ? _candles[i - 1].High : double.NaN,
         i > 0 ? _candles[i - 1].Low : double.NaN,
         _sinceCrossUp[i], _sinceCrossDown[i], _sinceTouchLong[i], _sinceTouchShort[i],
-        _bbMid[i], _donHigh[i], _donLow[i]);
+        _bbMid[i], _donHigh[i], _donLow[i], _trend[i], _vol[i], _burst[i]);
 }

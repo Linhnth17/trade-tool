@@ -8,7 +8,7 @@ Console.OutputEncoding = Encoding.UTF8;
 //            dotnet run -- [SYMBOL] [INTERVAL] [tùy chọn]   ví dụ: dotnet run -- BTCUSDT.P 15m   (một coin)
 //   --coins BTC,ETH,…    : các coin theo dõi cùng lúc (mặc định 10 coin lớn trên OKX Futures)
 //   --exchange okx|binance : nguồn dữ liệu (mặc định okx)
-//   --preset scalp|swing : bộ tham số (mặc định: nến ≤ 5m → scalp, lớn hơn → swing)
+//   --preset scalp|swing|momentum|trend : bộ tham số (mặc định: nến ≤ 5m → scalp, 1h-2h → momentum, ≥ 4h → trend, còn lại → swing)
 //   --set "EntryMode=Hybrid,AdxMin=18" : chỉnh nhanh tham số chiến lược mà không sửa code
 //   mặc định       : chart real-time trong console (coin đầu tiên, hoặc --focus ETH)
 //   --headless     : không vẽ chart console, chỉ in log (tự bật khi output bị chuyển hướng, vd. chạy trong Docker)
@@ -17,7 +17,9 @@ Console.OutputEncoding = Encoding.UTF8;
 //   --continuous   : giao dịch giả lập chạy liên tục, mọi lệnh mọi coin ghi vào MỘT file Excel; khởi động lại thì nạp tiếp
 //   --session 6h   : giao dịch giả lập có thời hạn; hết giờ tự tổng kết + xuất Excel
 //   --replay       : đi kèm --session: mô phỏng ngay trên dữ liệu 6 giờ gần nhất thay vì chờ real-time
-//   --capital 1000 --stake 10 --leverage 1 : vốn, tiền ký quỹ mỗi lệnh, đòn bẩy (tự giảm theo mức tối đa sàn cho từng coin)
+//   --capital 1000 --stake 1% --leverage 1 : vốn, tiền ký quỹ mỗi lệnh (1% = theo vốn hiện tại, 10 = cố định 10$),
+//                    đòn bẩy (tự giảm theo mức tối đa sàn và để giá thanh lý xa hơn SL)
+//   --max-drawdown 25% : vốn đã chốt sụt quá mức này so với đỉnh thì ngừng mở lệnh mới (mặc định 25%, 0 = tắt)
 //   --research     : so sánh các chiến lược trên nhiều coin × khung giờ (--intervals 15m,30m,1h --modes … --candles 5000)
 //   --diag         : điều kiện nào chặn lệnh nhiều nhất (theo từng coin)
 var options = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
@@ -39,7 +41,21 @@ bool continuous = options.ContainsKey("continuous") && !replay;
 bool headless = options.ContainsKey("headless") || Console.IsOutputRedirected;
 string? envPort = Environment.GetEnvironmentVariable("PORT");
 TimeSpan? sessionLength = options.TryGetValue("session", out var sl) ? ParseInterval(sl ?? "6h") : null;
-double capital = NumOpt("capital", 1000), stake = NumOpt("stake", 10), leverage = NumOpt("leverage", 1);
+double capital = NumOpt("capital", 1000), leverage = NumOpt("leverage", 1);
+string stakeText = options.GetValueOrDefault("stake") ?? "1%";
+double stakePct = stakeText.EndsWith('%') ? ParsePercent(stakeText, "stake") : 0;
+double stake = stakePct > 0 ? capital * stakePct : NumOpt("stake", 10);
+double maxDrawdown = ParsePercent(options.GetValueOrDefault("max-drawdown") ?? "25%", "max-drawdown");
+
+// "25%" → 0.25, "0" → 0. Sai định dạng thì dừng hẳn: đây là tham số rủi ro, không đoán thay người dùng
+static double ParsePercent(string text, string name)
+{
+    if (double.TryParse(text.TrimEnd('%'), NumberStyles.Float, CultureInfo.InvariantCulture, out var v)
+        && v is >= 0 and <= 100 && (text.EndsWith('%') || v == 0)) return v / 100;
+    Console.WriteLine($"--{name} không hợp lệ: \"{text}\". Ví dụ đúng: --{name} 1%");
+    Environment.Exit(2);
+    return 0;
+}
 
 // Tham số vị trí: "1h" (khung giờ) hoặc "BTCUSDT.P 15m" (một coin + khung giờ) như bản cũ.
 // Hậu tố ".P" như TradingView = hợp đồng vĩnh cửu (Futures); symbol không có .P là Spot.
@@ -58,18 +74,30 @@ string market = client.Market;
 int historyCandles = (int)NumOpt("history", 1500); // EMA200 cần ~600 nến để "ấm"; 1500 nến 1h ≈ 2 tháng
 int maxCandles = Math.Max(historyCandles, 2000);
 
-// --preset scalp|swing; mặc định: nến ≤ 5m → lướt sóng (scalp), lớn hơn → swing
+// --preset scalp|swing|momentum|trend; mặc định: nến ≤ 5m → scalp, 1h-2h → momentum, ≥ 4h → trend, còn lại → swing
 double feePct = futures ? 0.0005 : 0.001; // phí taker Futures 0.05%
 string preset = options.TryGetValue("preset", out var pr) && pr is not null
     ? pr.ToLowerInvariant()
-    : period <= TimeSpan.FromMinutes(5) ? "scalp" : "swing";
+    : period <= TimeSpan.FromMinutes(5) ? "scalp" : period >= TimeSpan.FromHours(4) ? "trend"
+    : period >= TimeSpan.FromHours(1) ? "momentum" : "swing";
 StrategySettings NewSettings()
 {
-    var s = preset == "scalp" ? StrategySettings.Scalp(feePct) : StrategySettings.Swing(feePct);
+    var s = preset switch
+    {
+        "scalp" => StrategySettings.Scalp(feePct),
+        "trend" => StrategySettings.Trend(feePct),
+        "momentum" => StrategySettings.Momentum(feePct),
+        _ => StrategySettings.Swing(feePct),
+    };
     ApplyOverrides(s, options.GetValueOrDefault("set"));
     return s;
 }
 var settings = NewSettings();
+if (settings.UsesTrendScore) // cần 90 ngày để có điểm xu hướng + thời gian để dựng lại lệnh đang chạy
+{
+    historyCandles = Math.Max(historyCandles, (int)Math.Ceiling((settings.EntryMode == EntryModes.Trend ? 150 : 110) / period.TotalDays));
+    maxCandles = Math.Max(maxCandles, historyCandles + 500);
+}
 
 static void ApplyOverrides(StrategySettings target, string? pairs)
 {
@@ -141,6 +169,15 @@ if (options.ContainsKey("diag"))
     return;
 }
 
+// Nến ≤ 5m mặc định dùng Scalp, mà Scalp lỗ sạch trong backtest 2024-2026 (phí lớn hơn lãi) → phải chọn rõ mới chạy
+if (settings.Name == "Scalp" && !options.ContainsKey("preset"))
+{
+    Console.WriteLine($"Không chạy nến {interval}: chiến lược Scalp mất hết vốn trong backtest 2024-2026 vì phí lớn hơn lãi mỗi lệnh.");
+    Console.WriteLine("Nên dùng nến 1h (Momentum). Vẫn muốn thử trên tài khoản giả lập: thêm --preset scalp");
+    Environment.ExitCode = 2;
+    return;
+}
+
 Console.WriteLine($"{coins.Length} coin {interval} · {market} · {settings.Name}/{settings.EntryMode} · phí {settings.FeePct:0.00#%}/chiều");
 var books = coins.Select(c => new CoinBook(c, NewSettings(), maxCandles)).ToList();
 string label = coins.Length == 1 ? books[0].Display : $"{coins.Length} coin";
@@ -152,7 +189,7 @@ if (replay && sessionLength is { } replayLength)
     var now = DateTimeOffset.UtcNow;
     var end = new DateTimeOffset(now.Ticks - now.Ticks % period.Ticks, TimeSpan.Zero); // mốc đóng nến gần nhất
     var replaySession = new PaperSession(
-        new PaperAccount(capital, stake, leverage, settings.FeePct, end - replayLength, end),
+        new PaperAccount(capital, stake, leverage, settings.FeePct, end - replayLength, end, stakePct, maxDrawdown),
         Path.Combine("reports", $"{fileTag}_{interval}_{(end - replayLength).ToLocalTime():yyyyMMdd_HHmm}_replay.xlsx"),
         label, market, interval, settings);
     var replayEngine = new Engine(client, books, interval, period, settings, replaySession, null, true, null, historyCandles);
@@ -187,14 +224,16 @@ PaperSession? session =
     null;
 
 PaperSession NewSession(DateTimeOffset start, DateTimeOffset end) => new(
-    new PaperAccount(capital, stake, leverage, settings.FeePct, start, end),
+    new PaperAccount(capital, stake, leverage, settings.FeePct, start, end, stakePct, maxDrawdown),
     Path.Combine("reports", $"{fileTag}_{interval}_{start.ToLocalTime():yyyyMMdd_HHmm}.xlsx"),
     label, market, interval, settings);
 
 // Chạy liên tục: một file duy nhất; có sẵn thì nạp lại toàn bộ lệnh cũ và chạy tiếp
 PaperSession ContinuousSession()
 {
-    string path = Path.Combine("reports", $"{fileTag}_{interval}_all.xlsx");
+    // Momentum ghi file riêng để không nối vào lịch sử của chiến lược 1h cũ
+    string tag = settings.EntryMode == EntryModes.Momentum ? "_momentum" : "";
+    string path = Path.Combine("reports", $"{fileTag}_{interval}{tag}_all.xlsx");
     var start = now0;
     List<PaperTrade> trades = [];
     if (File.Exists(path))
@@ -213,7 +252,7 @@ PaperSession ContinuousSession()
         }
     }
     var s = new PaperSession(
-        new PaperAccount(capital, stake, leverage, settings.FeePct, start, DateTimeOffset.MaxValue),
+        new PaperAccount(capital, stake, leverage, settings.FeePct, start, DateTimeOffset.MaxValue, stakePct, maxDrawdown),
         path, label, market, interval, settings);
     s.Account.Trades.AddRange(trades);
     return s;

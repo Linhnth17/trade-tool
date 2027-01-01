@@ -16,7 +16,7 @@ public sealed class OkxClient(bool futures) : IMarketData
     private const string RestBase = "https://www.okx.com";
     // Kênh nến của OKX nằm ở /business (không phải /public)
     private const string WsUrl = "wss://ws.okx.com:8443/ws/v5/business";
-    private const int PageSize = 100; // history-candles trả tối đa 100 nến/lần
+    private const int PageSize = 300; // history-candles trả tối đa 300 nến/lần
     private static readonly TimeSpan SilenceTimeout = TimeSpan.FromSeconds(30);
 
     private readonly HttpClient _http = new() { BaseAddress = new Uri(RestBase), Timeout = TimeSpan.FromSeconds(15) };
@@ -45,7 +45,7 @@ public sealed class OkxClient(bool futures) : IMarketData
         {
             string url = $"/api/v5/market/history-candles?instId={inst}&bar={bar}&limit={PageSize}" +
                          (before is { } b ? $"&after={b}" : "");
-            await using var stream = await _http.GetStreamAsync(url, ct);
+            await using var stream = await GetWithRetryAsync(url, ct);
             using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct);
             var root = doc.RootElement;
             if (root.GetProperty("code").GetString() != "0")
@@ -69,6 +69,19 @@ public sealed class OkxClient(bool futures) : IMarketData
         }
 
         return result.Count > total ? result.GetRange(result.Count - total, total) : result;
+    }
+
+    /// <summary>Bị giới hạn tốc độ (429) thì chờ 1, 2, 4, 8 giây rồi thử lại đúng trang đó, không tải lại từ đầu.</summary>
+    private async Task<Stream> GetWithRetryAsync(string url, CancellationToken ct)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try { return await _http.GetStreamAsync(url, ct); }
+            catch (HttpRequestException e) when (e.StatusCode == System.Net.HttpStatusCode.TooManyRequests && attempt < 4)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(1 << attempt), ct);
+            }
+        }
     }
 
     /// <summary>Đòn bẩy tối đa OKX cho phép (trường "lever" của instrument), vd. BTC 100, DOGE 50.</summary>

@@ -22,6 +22,11 @@ public sealed class CoinBook(string coin, StrategySettings settings, int maxCand
 
     public bool Ready { get { lock (Gate) return _candles.Count > 0; } }
     public MacdTrendStrategy Strategy { get { lock (Gate) return _strategy; } }
+    /// <summary>Tín hiệu mở của lệnh chiến lược đang giữ (null nếu không có lệnh).</summary>
+    public TradeMarker? OpenSignal
+    {
+        get { lock (Gate) return _strategy.InPosition ? _markers.FindLast(m => m.Signal.Type == SignalType.Open) : null; }
+    }
     public IndicatorSnapshot? LastClosed { get { lock (Gate) return _lastClosed; } }
     public DateTimeOffset LastOpenTime { get { lock (Gate) return _candles.Count > 0 ? _candles[^1].OpenTime : DateTimeOffset.MinValue; } }
 
@@ -245,6 +250,7 @@ public sealed class Engine(
         var closeTime = candle.OpenTime + period;
         session?.Account.OnCandle(b.Coin, candle, closeTime); // thanh lý / TP / SL trên cả nến trước khi xét tín hiệu
         var (snap, signals) = b.OnClosed(candle);
+        SyncTrend(b, candle, closeTime, signals);
         foreach (var sig in signals)
         {
             session?.Account.OnSignal(b.Coin, sig, closeTime, b.MaxLeverage);
@@ -257,6 +263,32 @@ public sealed class Engine(
         }
         if (headless)
             Console.WriteLine($"[{DateTime.Now:dd/MM HH:mm}] {b.Coin,-5} đóng {candle.Close,12:N4} · {b.Strategy.Regime(snap).Label}");
+    }
+
+    /// <summary>
+    /// Lệnh Trend kéo dài nhiều tuần nên bot hay khởi động giữa chừng. Mỗi nến đóng:
+    ///  - tài khoản còn lệnh mà chiến lược đã thoát/đổi chiều lúc bot tắt → đóng theo;
+    ///  - (chỉ Trend) chiến lược đang giữ lệnh mà tài khoản chưa từng vào → vào theo ở giá hiện tại, giữ nguyên SL/TP.
+    ///    Momentum thì không vào trễ: cú bứt đã qua.
+    /// </summary>
+    private void SyncTrend(CoinBook b, Candle candle, DateTimeOffset closeTime, IReadOnlyList<Signal> signals)
+    {
+        if (session is null || !settings.UsesTrendScore || signals.Count > 0) return;
+        var acc = session.Account;
+        var held = b.Strategy.Position;
+        var open = acc.OpenFor(b.Coin);
+        if (open is not null && open.Side != held)
+        {
+            var close = new Signal(SignalType.Close, open.Side, "Chiến lược đã thoát trong lúc bot dừng", candle.Close);
+            if (acc.OnSignal(b.Coin, close, closeTime) is not null) Log(b, close);
+            open = null;
+        }
+        if (settings.EntryMode == EntryModes.Trend && open is null && held is not null && b.OpenSignal is { } entry
+            && !acc.Snapshot().Any(t => t.Coin == b.Coin && t.Side == held && t.EntryTime > entry.Time))
+        {
+            var join = entry.Signal with { Price = candle.Close, Reason = "Vào theo xu hướng đang chạy. " + entry.Signal.Reason };
+            if (acc.OnSignal(b.Coin, join, closeTime, b.MaxLeverage) is not null) Log(b, join);
+        }
     }
 
     private void Log(CoinBook b, Signal sig)
