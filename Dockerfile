@@ -21,9 +21,11 @@ COPY --from=build /app .
 ENV PORT=8080
 EXPOSE 8080
 
-# 10 coin OKX Futures, nến 1h, chiến lược Breakout, chạy liên tục không nghỉ:
-# mọi lệnh mọi coin ghi vào một file reports/OKX_10coin_1h_all.xlsx.
+# 10 coin OKX Futures, nến 1h, chiến lược Momentum (ngắn hạn, giữ lệnh khoảng 1 ngày), chạy liên tục không nghỉ:
+# mọi lệnh mọi coin ghi vào một file reports/OKX_10coin_1h_momentum_all.xlsx.
 # Đổi tham số ở đây (hoặc "Docker Command" trên Render) nếu muốn: coin, nến, vốn, tiền mỗi lệnh, đòn bẩy...
-# Lưu ý: nến 1h có SL thường cách giá vào > 1%, đòn bẩy 100x bị thanh lý ở ~0.6% → nên dùng ≤ 20x.
+# Đòn bẩy tự giảm theo từng lệnh để giá thanh lý luôn xa hơn SL (đặt 20x thì thực tế trung bình ~13x).
+# --stake quyết định rủi ro: 1% vốn/lệnh là thận trọng, 2-3% là mạnh, từ 8% trở lên dễ mất quá nửa vốn.
+# --max-drawdown: vốn sụt quá mức này so với đỉnh thì ngừng mở lệnh mới.
 ENTRYPOINT ["dotnet", "BtcSignalBot.dll"]
-CMD ["1h", "--continuous", "--capital", "1000", "--stake", "10", "--leverage", "100", "--headless", "--set", "EntryMode=Breakout"]
+CMD ["1h", "--continuous", "--capital", "1000", "--stake", "1%", "--leverage", "20", "--max-drawdown", "25%", "--headless"]

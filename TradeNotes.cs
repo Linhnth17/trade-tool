@@ -25,6 +25,11 @@ public static class TradeNotes
         // ── 1. Vì sao vào lệnh ──
         var why = new List<string>();
         if (x is null) why.Add(open.Reason);
+        else if (s.UsesTrendScore)
+        {
+            why.Add($"{MacdTrendStrategy.Trigger(open.Side, x, s) ?? open.Reason}.");
+            why.Add($"Biến động quy năm {x.AnnualVol:0%} → dùng {open.SizeFactor:0%} số tiền mỗi lệnh (coin càng biến động càng vào ít).");
+        }
         else if (MacdTrendStrategy.EffectiveMode(x, s) is EntryModes.MeanRev or EntryModes.Breakout)
         {
             // Breakout / MeanRev: liệt kê đúng các điều kiện của chế độ đó, kèm số liệu lúc vào lệnh
@@ -83,7 +88,11 @@ public static class TradeNotes
                 : $"−DI {x.MinusDi:F0} > +DI {x.PlusDi:F0}: bên bán đang áp đảo bên mua.");
             why.Add($"Volume nến tín hiệu = {x.VolumeRatio:0.0}× trung bình {s.VolumePeriod} nến: có dòng tiền xác nhận, không phải nến \"rỗng\".");
         }
-        why.Add("Sau khi vào, lệnh được giữ cho tới khi chạm TP hoặc SL. Không có thoát sớm, không đóng theo nến.");
+        why.Add(s.EntryMode == EntryModes.Momentum
+            ? $"Lệnh được giữ {s.HoldHours:0} giờ kể từ cú bứt gần nhất, đóng sớm hơn nếu giá bứt ngược chiều hoặc chạm TP/SL."
+            : s.EntryMode == EntryModes.Trend
+            ? "Lệnh được giữ nhiều ngày tới nhiều tuần, đóng khi điểm xu hướng đảo dấu (xét lúc đóng nến) hoặc khi chạm TP/SL."
+            : "Sau khi vào, lệnh được giữ cho tới khi chạm TP hoặc SL. Không có thoát sớm, không đóng theo nến.");
         sections.Add(new($"Vì sao {(isLong ? "MUA (LONG)" : "BÁN (SHORT)")} ở {entry:N2}", why));
 
         // ── 2. Vì sao đặt SL ở đó ──
@@ -111,7 +120,8 @@ public static class TradeNotes
         if (open.Plan is { } tpPlan)
             tpLines.Add($"TP theo {tpPlan.TpBasis}.");
         tpLines.Add($"TP cách giá vào {tpDist:N2}$ ({tpDist / entry:0.00%}) → R:R thực tế 1:{rr:0.0#}. " +
-                    "R:R không cố định: xu hướng càng mạnh càng để lệnh chạy xa, gặp kháng cự/hỗ trợ thì chốt sớm hơn.");
+                    (s.UsesTrendScore ? "" :
+                    "R:R không cố định: xu hướng càng mạnh càng để lệnh chạy xa, gặp kháng cự/hỗ trợ thì chốt sớm hơn."));
         tpLines.Add($"Nếu chạm TP: lãi khoảng {gainUsd:N2}$ (≈ {gainUsd / margin:0%} ký quỹ, đã trừ phí).");
         if (gainUsd > 0)
             tpLines.Add($"Để hòa vốn cần thắng ít nhất {lossUsd / (lossUsd + gainUsd):0%} số lệnh " +

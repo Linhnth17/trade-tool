@@ -290,7 +290,7 @@ function render(st) {
       <span>Take profit</span><span class="up">${px(p.tp)} (${pct(p.tp / p.entry - 1)})</span>
       <span>Stop loss</span><span class="down">${px(p.sl)} (${pct(p.sl / p.entry - 1)})</span>
       <span>R:R</span><span>1:${p.rr.toFixed(2)}</span>
-      <span>Đóng lệnh khi</span><span>chạm TP hoặc SL</span>`;
+      <span>Đóng lệnh khi</span><span>${st.settings.mode === 'Trend' ? 'xu hướng đảo chiều, hoặc chạm TP/SL' : st.settings.mode === 'Momentum' ? 'hết giờ giữ lệnh, hoặc chạm TP/SL' : 'chạm TP hoặc SL'}</span>`;
   } else if (pv && pv.type === 'open') {
     b.className = 'banner alert';
     b.textContent = `⚡ ${st.coin}: SẮP CÓ TÍN HIỆU ${pv.side} — đang chờ xác nhận`;
@@ -342,13 +342,15 @@ function render(st) {
            <div class="muted num">${s.remaining > 0 ? 'Còn ' + dur(s.remaining) : s.openCount ? 'Hết giờ — chờ lệnh đang mở chạm TP/SL' : 'Đã kết thúc'} · ${hhmm(s.start)} → ${hhmm(s.end)}</div>`}
       <div class="kv num">
         <span>Mỗi lệnh</span><span>${fmt(s.stake)}$ × tối đa ${s.leverage}x</span>
+        <span>Sụt vốn từ đỉnh</span><span>${(s.drawdown * 100).toFixed(1)}%${s.maxDrawdown > 0 ? ` (ngừng ở ${(s.maxDrawdown * 100).toFixed(0)}%)` : ''}</span>
         <span>Phí 1 lệnh (2 chiều)</span><span>~${fmt(s.stake * s.leverage * s.fee * 2)}$</span>
         <span>Thanh lý khi giá ngược</span><span class="warn">~${(liqMove * 100).toFixed(2)}%</span>
         <span>Đã chốt</span><span class="${cls(s.pnl)}">${usd(s.pnl, 2)}</span>
         <span>Thắng / Thua</span><span>${s.wins} / ${s.losses}</span>
         <span>Đang mở</span><span>${s.openCount} lệnh</span>
       </div>
-      ${s.leverage >= 20 ? `<div class="warnbox">Đòn bẩy ${s.leverage}x: giá đi ngược ~${(liqMove * 100).toFixed(2)}% là mất hết ${fmt(s.stake)}$ của lệnh. Coin nào sàn chỉ cho tối đa thấp hơn thì dùng mức đó.</div>` : ''}
+      ${s.halted ? '<div class="warnbox">⛔ Đã ngừng mở lệnh mới vì vốn sụt quá ngưỡng. Xem lại kết quả trước khi chạy tiếp.</div>' : ''}
+      ${s.leverage >= 20 ? `<div class="warnbox">Đòn bẩy tối đa ${s.leverage}x: bot tự hạ theo từng lệnh để giá thanh lý luôn xa hơn SL. Coin nào sàn chỉ cho tối đa thấp hơn thì dùng mức đó.</div>` : ''}
       <a class="btn ${s.hasReport ? '' : 'disabled'}" href="/report.xlsx">⬇ Tải báo cáo Excel</a>
       <a class="btn" style="background:var(--panel-2);color:var(--text)" href="/reports">Các báo cáo</a>`;
 

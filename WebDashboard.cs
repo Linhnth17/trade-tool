@@ -365,6 +365,7 @@ public sealed class WebDashboard : IDisposable
                 uptime = PaperSession.Uptime(now - acc.Start),
                 totalTrades = allTrades.Count,
                 capital = acc.InitialCapital, stake = acc.MarginPerTrade, leverage = acc.Leverage, fee = acc.FeePct,
+                drawdown = acc.Drawdown, maxDrawdown = acc.MaxDrawdown, halted = acc.Halted,
                 equity = acc.Equity(PriceOf), balance = acc.Balance, pnl = acc.TotalPnl,
                 wins = acc.Wins, losses = acc.Losses, openCount = acc.OpenTrades.Count,
                 hasReport = session is not null && File.Exists(session.ReportPath),

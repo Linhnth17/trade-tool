@@ -51,13 +51,37 @@ public sealed class PaperTrade
 /// Isolated margin: giá đi ngược ~(1/đòn bẩy − tỷ lệ ký quỹ duy trì) là bị THANH LÝ, mất hết ký quỹ của lệnh.
 /// </summary>
 public sealed class PaperAccount(
-    double capital, double margin, double leverage, double feePct, DateTimeOffset start, DateTimeOffset end)
+    double capital, double margin, double leverage, double feePct, DateTimeOffset start, DateTimeOffset end,
+    double marginPct = 0, double maxDrawdown = 0)
 {
     /// <summary>Tỷ lệ ký quỹ duy trì bậc nhỏ nhất (~0.4%).</summary>
     public const double MaintenanceMarginRate = 0.004;
 
     public double InitialCapital => capital;
-    public double MarginPerTrade => margin;
+    /// <summary>Tiền mỗi lệnh: cố định, hoặc <c>marginPct</c> × vốn hiện tại (lãi thì tăng dần, lỗ thì tự giảm).</summary>
+    public double MarginPerTrade { get { lock (_gate) return marginPct > 0 ? Math.Max(BalanceUnlocked(), 0) * marginPct : margin; } }
+    public double MaxDrawdown => maxDrawdown;
+
+    /// <summary>Mức sụt của vốn đã chốt so với đỉnh (0.2 = 20%).</summary>
+    public double Drawdown
+    {
+        get
+        {
+            lock (_gate)
+            {
+                double balance = capital, peak = capital;
+                foreach (var t in Trades.Where(t => !t.IsOpen).OrderBy(t => t.ExitTime))
+                {
+                    balance += t.Pnl;
+                    peak = Math.Max(peak, balance);
+                }
+                return 1 - balance / peak;
+            }
+        }
+    }
+
+    /// <summary>Đã sụt quá ngưỡng cho phép: không mở lệnh mới (lệnh đang mở vẫn được quản lý tới khi thoát).</summary>
+    public bool Halted => maxDrawdown > 0 && Drawdown >= maxDrawdown;
     public double Leverage => leverage;   // đòn bẩy mong muốn; từng lệnh có thể thấp hơn nếu coin không cho phép
     public double FeePct => feePct;
     public DateTimeOffset Start => start;
@@ -68,6 +92,16 @@ public sealed class PaperAccount(
     {
         double move = Math.Max(1 / leverage - MaintenanceMarginRate, 0);
         return side == Side.Long ? entry * (1 - move) : entry * (1 + move);
+    }
+
+    /// <summary>
+    /// Đòn bẩy cao nhất mà giá thanh lý vẫn nằm xa hơn SL (chừa 20%). Vượt mức này thì SL vô dụng: lệnh cháy hết ký quỹ
+    /// trước khi kịp cắt lỗ.
+    /// </summary>
+    public static double SafeLeverage(double entry, double stopLoss)
+    {
+        double slDist = Math.Abs(entry - stopLoss) / entry;
+        return double.IsNaN(slDist) ? 1 : Math.Max(1, Math.Floor(10 / (slDist * 1.2 + MaintenanceMarginRate)) / 10);
     }
 
     private readonly object _gate = new();   // engine ghi, web đọc từ luồng khác
@@ -133,9 +167,12 @@ public sealed class PaperAccount(
             var open = Trades.FirstOrDefault(t => t.IsOpen && t.Coin == coin);
             if (s.Type == SignalType.Open && open is null && time >= start && time < end) // lúc hết giờ thì không mở lệnh mới
             {
-                if (BalanceUnlocked() - Trades.Where(t => t.IsOpen).Sum(t => t.Margin) < margin) return null; // hết ký quỹ trống
-                double lev = Math.Min(leverage, maxLeverage);
-                double notional = margin * lev;
+                if (Halted) return null;
+                double used = MarginPerTrade * s.SizeFactor;
+                if (used <= 0) return null;
+                if (BalanceUnlocked() - Trades.Where(t => t.IsOpen).Sum(t => t.Margin) < used) return null; // hết ký quỹ trống
+                double lev = Math.Min(Math.Min(leverage, maxLeverage), SafeLeverage(s.Price, s.StopLoss));
+                double notional = used * lev;
                 var t = new PaperTrade
                 {
                     No = Trades.Count + 1,
@@ -145,7 +182,7 @@ public sealed class PaperAccount(
                     EntryPrice = s.Price,
                     TakeProfit = s.TakeProfit,
                     StopLoss = s.StopLoss,
-                    Margin = margin,
+                    Margin = used,
                     Leverage = lev,
                     Notional = notional,
                     Quantity = notional / s.Price,
@@ -241,7 +278,8 @@ public sealed class PaperSession(
             : left > TimeSpan.Zero ? $"còn {left:hh\\:mm\\:ss}" : "HẾT GIỜ, chờ lệnh chạm TP/SL";
         return $"PHIÊN THỬ: {time} │ " +
                $"x{account.Leverage:0.#} · Vốn {account.InitialCapital:N2}$ → {eq:N2}$ ({(eq / account.InitialCapital - 1):+0.000%;-0.000%}) │ " +
-               $"{account.Closed.Count} lệnh đã đóng{openText}";
+               $"{account.Closed.Count} lệnh đã đóng{openText}" +
+               (account.Halted ? $" │ ⛔ NGỪNG MỞ LỆNH: vốn sụt {account.Drawdown:0%} ≥ ngưỡng {account.MaxDrawdown:0%}" : "");
     }
 
     public void PrintSummary(DateTimeOffset end)
@@ -301,12 +339,20 @@ public static class ExcelReport
             ("Thời lượng (giờ)", Math.Round((endTime - acc.Start).TotalHours, 2), "0.00"),
             ("", "", null),
             ("Vốn ban đầu", acc.InitialCapital, Money),
-            ("Tiền mỗi lệnh (ký quỹ)", acc.MarginPerTrade, Money),
+            ("Tiền mỗi lệnh (ký quỹ, hiện tại)", acc.MarginPerTrade, Money),
+            ("Sụt vốn từ đỉnh (đã chốt)", acc.Drawdown, "0.0%"),
+            ("Trạng thái", acc.Halted ? $"ĐÃ NGỪNG mở lệnh mới: sụt vốn quá ngưỡng {acc.MaxDrawdown:0%}" : "Đang giao dịch", null),
             ("Đòn bẩy (tối đa)", acc.Leverage, "0\"x\""),
             ("Phí mỗi chiều", acc.FeePct, "0.00#%"),
-            ("Chiến lược", $"{s.Name} · {s.EntryMode}: EMA{s.FastEma}/{s.SlowEma}, MACD {s.MacdFast}/{s.MacdSlow}/{s.MacdSignal}, " +
+            ("Chiến lược", s.EntryMode == EntryModes.Trend
+                ? $"Trend: động lượng 14/30/60/90 ngày, vào khi |điểm| ≥ {s.TrendEntry:0.0#}, thoát khi điểm về {s.TrendExit:0.0#}; " +
+                  $"SL {s.TrendSlAtr:0.#} ATR, TP {s.TrendTpR:0.#}R"
+                : s.EntryMode == EntryModes.Momentum
+                ? $"Momentum: bứt ≥ {s.BurstMin:0.#}× biến động 12 giờ cùng chiều xu hướng lớn, giữ {s.HoldHours:0} giờ; " +
+                  $"SL {s.MomentumSlAtr:0.#} ATR, TP {s.MomentumTpR:0.#}R"
+                : $"{s.Name} · {s.EntryMode}: EMA{s.FastEma}/{s.SlowEma}, MACD {s.MacdFast}/{s.MacdSlow}/{s.MacdSignal}, " +
                            $"RSI {s.RsiPeriod}, lọc sideway ADX {s.AdxMin:0} / CHOP {s.ChopMax:0.#}", null),
-            ("TP / SL", $"SL sau đáy/đỉnh {s.SwingLookback} nến (+{s.SlAtrBuffer} ATR, {s.SlMinAtr}–{s.SlMaxAtr} ATR); " +
+            ("TP / SL", s.UsesTrendScore ? "SL/TP rộng, chủ yếu thoát theo điều kiện của chiến lược" : $"SL sau đáy/đỉnh {s.SwingLookback} nến (+{s.SlAtrBuffer} ATR, {s.SlMinAtr}–{s.SlMaxAtr} ATR); " +
                         $"TP theo chiến lược (R theo ADX / đường giữa Bollinger), bỏ lệnh nếu R:R < {s.MinRR}", null),
             ("R:R trung bình", closed.Count > 0
                 ? closed.Average(t => Math.Abs(t.TakeProfit - t.EntryPrice) / Math.Abs(t.EntryPrice - t.StopLoss)) : 0, "0.00"),
@@ -326,7 +372,7 @@ public static class ExcelReport
             ("Tài sản cuối (đã chốt)", balance, Money),
             ("Tài sản tăng/giảm", totalPnl / acc.InitialCapital, Pct),
             ("Lãi/lỗ so với tổng ký quỹ đã vào lệnh",
-                closed.Count > 0 ? totalPnl / (closed.Count * acc.MarginPerTrade) : 0, Pct),
+                closed.Count > 0 ? totalPnl / closed.Sum(t => t.Margin) : 0, Pct),
         };
         for (int i = 0; i < rows.Length; i++)
         {
@@ -338,7 +384,9 @@ public static class ExcelReport
                 ws.Range(i + 3, 1, i + 3, 2).Style.Font.SetBold();
         }
         ws.Cell(rows.Length + 4, 1).Value = "Giao dịch giả lập, không phải lời khuyên đầu tư. " +
-                                            "Mỗi lệnh chạy đủ chu kỳ: chỉ đóng khi chạm TP hoặc SL (khớp đúng giá TP/SL).";
+                                            (s.UsesTrendScore
+                                                ? "Lệnh đóng theo điều kiện thoát của chiến lược (giá đóng nến), hoặc khi chạm TP/SL."
+                                                : "Mỗi lệnh chạy đủ chu kỳ: chỉ đóng khi chạm TP hoặc SL (khớp đúng giá TP/SL).");
         ws.Cell(rows.Length + 4, 1).Style.Font.SetItalic().Font.SetFontColor(XLColor.Gray);
         ws.Column(1).Width = 38;
         ws.Column(2).Width = 60;
